@@ -22,6 +22,27 @@ sc_downloads_enabled: bool = True
 _sc_error_last_notified: float = 0.0
 _SC_ERROR_NOTIFY_COOLDOWN: int = 600  # seconds (10 min)
 
+# Circuit breaker: once all SC/YT proxies are exhausted, every subsequent track
+# in a running batch was replaying the *entire* rotation cycle (and re-notifying
+# admin at every step) instead of just failing fast. For a large playlist this
+# turned one real outage into thousands of admin messages. While the breaker is
+# open, download/search helpers fail immediately with no network call and no
+# rotation — so a dead proxy pool degrades to one notification burst per
+# cooldown window instead of one burst per track.
+_sc_dead_until: float = 0.0
+_yt_dead_until: float = 0.0
+_CIRCUIT_COOLDOWN: int = 900  # seconds (15 min)
+
+
+def sc_circuit_open() -> bool:
+    """True while SC is in a post-exhaustion cooldown — callers should fast-fail."""
+    return time.monotonic() < _sc_dead_until
+
+
+def yt_circuit_open() -> bool:
+    """True while YT is in a post-exhaustion cooldown — callers should fast-fail."""
+    return time.monotonic() < _yt_dead_until
+
 # ── Shared proxy pool (SC + YT) ───────────────────────────────────────────────
 # Single proxy list used by both SC and YT, with independent rotation indices.
 _sc_proxies: list[str] = [p.strip() for p in settings.SC_PROXIES.split(",") if p.strip()] if settings.SC_PROXIES else []
@@ -95,6 +116,13 @@ class _BatchQueueItem:
 
 # Queue of users waiting for a free batch download slot
 _batch_queue: list[_BatchQueueItem] = []
+
+# Large-batch admin approval gate: one huge playlist is what burns through every
+# SC proxy and bans the server's IP for everyone — so playlists at/above
+# settings.SC_BATCH_APPROVAL_THRESHOLD need an explicit admin Да/Нет before
+# they're allowed to start. Keyed by user_id; value holds everything needed to
+# resume _try_start_or_queue() once the admin answers.
+_pending_batch_starts: dict[int, dict] = {}
 
 # ── Text constants ────────────────────────────────────────────────────────────
 
@@ -308,6 +336,35 @@ async def notify_admin_sc_error(bot, user_id: int, username: str | None, context
         log.warning("Failed to notify admin about SC error: %s", exc)
 
 
+async def request_batch_start_approval(bot, user_id: int, username: str | None, track_count: int) -> None:
+    """Ask the admin to approve/deny starting a large batch download.
+
+    Fired when a playlist's track count reaches settings.SC_BATCH_APPROVAL_THRESHOLD —
+    a single big playlist is what exhausts every proxy and bans the server's IP
+    for all users, so a human has to sign off before it can run.
+    """
+    if not settings.ADMIN_ID:
+        return
+    name = f"@{username}" if username else f"#{user_id}"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Разрешить", callback_data=f"batch_start:approve:{user_id}"),
+        InlineKeyboardButton(text="🚫 Отклонить", callback_data=f"batch_start:deny:{user_id}"),
+    ]])
+    try:
+        await bot.send_message(
+            settings.ADMIN_ID,
+            f"❓ <b>Запрос на большую загрузку</b>\n\n"
+            f"👤 {name} (<code>{user_id}</code>)\n"
+            f"🎵 Треков: <b>{track_count}</b>\n\n"
+            f"Большой плейлист может исчерпать прокси и забанить SC для всех "
+            f"пользователей. Разрешить скачивание?",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+    except Exception as exc:
+        log.warning("Failed to send batch approval request: %s", exc)
+
+
 def get_network_status() -> dict:
     """Return current SC/YT network routing status for display in dashboard / admin."""
     on_proxy = _sc_proxy_index >= 0
@@ -409,7 +466,7 @@ async def rotate_sc_proxy(bot) -> bool:
     Returns True if switched to a new proxy, False if all proxies were exhausted
     and we reverted to the main IP.
     """
-    global _sc_proxy_index
+    global _sc_proxy_index, _sc_dead_until
     from core import sc_downloader
 
     async with _sc_proxy_rotate_lock:
@@ -417,14 +474,19 @@ async def rotate_sc_proxy(bot) -> bool:
         old_index = _sc_proxy_index
 
         if not _sc_proxies:
-            # No proxies configured — just notify admin and stay on main IP
-            if settings.ADMIN_ID:
+            # No proxies configured — nothing to rotate to, so this is an
+            # immediate "exhaustion": open the breaker so the rest of a batch
+            # doesn't re-notify admin on every single track.
+            already_open = sc_circuit_open()
+            _sc_dead_until = time.monotonic() + _CIRCUIT_COOLDOWN
+            if settings.ADMIN_ID and not already_open:
                 try:
                     await bot.send_message(
                         settings.ADMIN_ID,
                         f"⚠️ <b>SC: ошибка с {server_ip}</b>\n\n"
                         f"Прокси не настроены (<code>SC_PROXIES</code> пуст).\n"
-                        f"Скачивание с SC может быть недоступно.",
+                        f"Скачивание с SC может быть недоступно.\n\n"
+                        f"Дальнейшие попытки приостановлены на {_CIRCUIT_COOLDOWN // 60} мин.",
                         parse_mode="HTML",
                     )
                 except Exception as exc:
@@ -475,20 +537,26 @@ async def rotate_sc_proxy(bot) -> bool:
                     log.warning("Failed to notify admin (next proxy): %s", exc)
             return True
         else:
-            # All proxies exhausted — revert to main IP
+            # All proxies exhausted — revert to main IP and open the breaker so
+            # the remaining tracks in this batch fast-fail instead of replaying
+            # the whole rotation (and re-notifying admin) one more time each.
             _sc_proxy_index = -1
             old_proxy = _sc_proxies[old_index]
             sc_downloader.set_active_proxy("")
             asyncio.create_task(db.set_proxy_state("sc", None))
             log.warning("SC proxy rotation: all proxies exhausted, reverting to main IP")
-            if settings.ADMIN_ID:
+            already_open = sc_circuit_open()
+            _sc_dead_until = time.monotonic() + _CIRCUIT_COOLDOWN
+            if settings.ADMIN_ID and not already_open:
                 try:
                     await bot.send_message(
                         settings.ADMIN_ID,
                         f"🔴 <b>SC: все прокси исчерпаны</b>\n\n"
                         f"<code>{old_proxy}</code> — тоже не работает.\n\n"
                         f"Возвращаюсь к {server_ip}.\n"
-                        f"Скачивание с SC может быть недоступно.",
+                        f"Скачивание с SC может быть недоступно.\n\n"
+                        f"Дальнейшие попытки приостановлены на {_CIRCUIT_COOLDOWN // 60} мин, "
+                        f"чтобы не спамить при батч-загрузках.",
                         parse_mode="HTML",
                     )
                 except Exception as exc:
@@ -515,17 +583,20 @@ async def rotate_yt_proxy(bot) -> bool:
 
     Returns True if switched to a new proxy, False if all proxies are exhausted.
     """
-    global _yt_proxy_index
+    global _yt_proxy_index, _yt_dead_until
     from core import sc_downloader
 
     async with _yt_proxy_rotate_lock:
         if not _sc_proxies:
-            if settings.ADMIN_ID:
+            already_open = yt_circuit_open()
+            _yt_dead_until = time.monotonic() + _CIRCUIT_COOLDOWN
+            if settings.ADMIN_ID and not already_open:
                 try:
                     await bot.send_message(
                         settings.ADMIN_ID,
                         "⚠️ <b>YouTube: ошибка скачивания</b>\n\n"
-                        "Прокси не настроены — подключить новый IP для YT невозможно.",
+                        "Прокси не настроены — подключить новый IP для YT невозможно.\n\n"
+                        f"Дальнейшие попытки приостановлены на {_CIRCUIT_COOLDOWN // 60} мин.",
                         parse_mode="HTML",
                     )
                 except Exception as exc:
@@ -540,12 +611,16 @@ async def rotate_yt_proxy(bot) -> bool:
             sc_downloader.set_yt_active_proxy("")
             asyncio.create_task(db.set_proxy_state("yt", None))
             log.warning("YT proxy rotation: all proxies exhausted, reverting to main IP")
-            if settings.ADMIN_ID:
+            already_open = yt_circuit_open()
+            _yt_dead_until = time.monotonic() + _CIRCUIT_COOLDOWN
+            if settings.ADMIN_ID and not already_open:
                 try:
                     await bot.send_message(
                         settings.ADMIN_ID,
                         "🔴 <b>YouTube: все прокси исчерпаны</b>\n\n"
-                        f"Возвращаюсь к {get_server_ip_label()} для YT.",
+                        f"Возвращаюсь к {get_server_ip_label()} для YT.\n\n"
+                        f"Дальнейшие попытки приостановлены на {_CIRCUIT_COOLDOWN // 60} мин, "
+                        f"чтобы не спамить при батч-загрузках.",
                         parse_mode="HTML",
                     )
                 except Exception as exc:
@@ -594,6 +669,9 @@ async def download_with_proxy_rotation(url: str, user_id: int, bot) -> tuple[str
     from core import sc_downloader
     from core.sc_downloader import SCBanError
 
+    if sc_circuit_open():
+        raise SCBanError("SC circuit breaker active — all proxies recently exhausted")
+
     # max attempts = initial + one per proxy (rotation eventually returns False)
     max_attempts = len(_sc_proxies) + 2
     rotated = False
@@ -625,6 +703,9 @@ async def download_yt_with_proxy_rotation(url: str, user_id: int, bot, on_geo_bl
     """
     from core import sc_downloader
     from core.sc_downloader import SCBanError, GeoBlockError
+
+    if yt_circuit_open():
+        raise SCBanError("YT circuit breaker active — all proxies recently exhausted")
 
     max_attempts = len(_sc_proxies) + 2
     rotated = False
@@ -672,6 +753,9 @@ async def extract_yt_url_info_with_proxy_rotation(url: str, bot, on_geo_block=No
     """
     from core import sc_downloader
     from core.sc_downloader import SCBanError, GeoBlockError
+
+    if yt_circuit_open():
+        raise SCBanError("YT circuit breaker active — all proxies recently exhausted")
 
     max_attempts = len(_sc_proxies) + 2
     rotated = False
@@ -732,6 +816,9 @@ async def search_with_proxy_rotation(query: str, max_results: int, bot) -> list:
     """
     from core import sc_downloader
     from core.sc_downloader import SCBanError
+
+    if sc_circuit_open():
+        raise SCBanError("SC circuit breaker active — all proxies recently exhausted")
 
     max_attempts = len(_sc_proxies) + 2
     rotated = False

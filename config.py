@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     SC_COOKIE_FILE: str = ""  # path to Netscape cookie file for SoundCloud auth (e.g. /app/sc_cookies.txt)
     YT_COOKIE_FILE: str = ""  # path to Netscape cookie file for YouTube auth (e.g. /app/yt_cookies.txt)
     SC_MAX_BATCH_DOWNLOADS: int = 2  # max concurrent SC batch downloads across all users
+    SC_BATCH_APPROVAL_THRESHOLD: int = 150  # playlists at/above this many tracks need admin Да/Нет before starting (0 = disabled)
     YM_BOT_TOKEN: str = ""          # optional bot-level YM token for reading public playlists without user auth
     POSTGRES_URL: str = ""          # postgresql://user:pass@host:5432/music_bot
     # Batch download access control:

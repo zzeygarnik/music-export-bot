@@ -42,6 +42,7 @@ class SCBatchFlow(StatesGroup):
     sc_downloading = State()       # batch download in progress
     track_selection = State()      # user searches and picks specific tracks
     sc_queued = State()            # waiting in batch download queue
+    sc_pending_approval = State() # large playlist waiting for admin Да/Нет
 
 
 class SpotifyFlow(StatesGroup):

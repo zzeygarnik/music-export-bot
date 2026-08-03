@@ -8,7 +8,7 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from aiogram import Router, F
-from aiogram.types import Message, CallbackQuery, FSInputFile
+from aiogram.types import Message, CallbackQuery, FSInputFile, InlineKeyboardMarkup
 from aiogram.fsm.context import FSMContext
 
 from bot.states import ExportFlow, SCSearchFlow, SCBatchFlow, YMShareFlow, SpotifyFlow
@@ -130,8 +130,12 @@ async def _fetch_track(
                 req_title = title.lower()
                 # token_set_ratio can give 85%+ when only artist matches and title is short
                 # (e.g. "crocodiller рис" vs "crocodiller story savelovskaya").
-                # Guard: require titles to be at least 60% similar.
-                title_ok = not (req_title and hit_title and fuzz.partial_ratio(req_title, hit_title) < 60)
+                # Guard: require titles to be at least 60% similar. Use full-string ratio(),
+                # not partial_ratio() — partial_ratio scores the best-matching substring, so a
+                # short unrelated title (e.g. "Лав") can score 60%+ against a long title just by
+                # sharing a few characters in some window, wrongly reusing another track's cache
+                # entry (and its file_id) for this one.
+                title_ok = not (req_title and hit_title and fuzz.ratio(req_title, hit_title) < 60)
                 if title_ok:
                     return _TrackFetchResult(
                         track=track, artist=artist, title=title, cache_key=cache_key,
@@ -296,6 +300,33 @@ async def _try_start_or_queue(
         if start_text:
             start_text = start_text.rstrip("…") + f"\n<i>Убрано дублей: {dup_count}.</i>"
 
+    threshold = settings.SC_BATCH_APPROVAL_THRESHOLD
+    is_admin = settings.ADMIN_ID != 0 and user_id == settings.ADMIN_ID
+    if threshold > 0 and len(tracks) >= threshold and not is_admin:
+        _hcommon._pending_batch_starts[user_id] = {
+            "call": call,
+            "state": state,
+            "user_id": user_id,
+            "username": username,
+            "tracks": tracks,
+            "start_idx": start_idx,
+            "start_text": start_text,
+        }
+        await call.message.edit_text(
+            f"⏳ Плейлист большой (<b>{len(tracks)}</b> треков) — жду подтверждения администратора.\n\n"
+            f"Как только решение будет принято, пришлю уведомление.",
+            parse_mode="HTML",
+            # Explicit empty markup — aiogram drops the reply_markup field entirely when it's
+            # None, which makes Telegram keep whatever keyboard the message had before (the
+            # sc_resume_choice buttons). Left in place, those buttons stay tappable while the
+            # state has already moved to sc_pending_approval, so a tap silently no-ops instead
+            # of doing anything.
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+        )
+        await state.set_state(SCBatchFlow.sc_pending_approval)
+        asyncio.create_task(_hcommon.request_batch_start_approval(call.message.bot, user_id, username, len(tracks)))
+        return
+
     if _batch_semaphore.locked():
         if any(item.user_id == user_id for item in _batch_queue):
             await call.answer("⏳ Ты уже в очереди.", show_alert=True)
@@ -324,6 +355,62 @@ async def _try_start_or_queue(
         await call.message.edit_text(text, parse_mode="HTML", reply_markup=sc_stop_keyboard())
         await state.set_state(SCBatchFlow.sc_downloading)
         asyncio.create_task(_run_batch_download(call.message, state, user_id, username, tracks, start_idx))
+
+
+@router.callback_query(F.data.startswith("batch_start:approve:"))
+async def on_batch_start_approve(call: CallbackQuery) -> None:
+    """Admin approved a large-batch request — resume _try_start_or_queue for that user."""
+    if not settings.ADMIN_ID or call.from_user.id != settings.ADMIN_ID:
+        await call.answer()
+        return
+    target_id = int(call.data.split(":")[-1])
+    pending = _hcommon._pending_batch_starts.pop(target_id, None)
+    if pending is None:
+        await call.answer("Запрос уже обработан или устарел.", show_alert=True)
+        return
+    await call.answer("Разрешено")
+    try:
+        await call.message.edit_text(call.message.text + "\n\n✅ Разрешено.", reply_markup=None)
+    except Exception:
+        pass
+    try:
+        await pending["call"].message.bot.send_message(
+            target_id, "✅ Администратор разрешил загрузку — начинаю."
+        )
+    except Exception as exc:
+        log.warning("Failed to notify user of batch approval: %s", exc)
+    await _try_start_or_queue(
+        pending["call"], pending["state"], pending["user_id"], pending["username"],
+        pending["tracks"], pending["start_idx"], pending["start_text"],
+    )
+
+
+@router.callback_query(F.data.startswith("batch_start:deny:"))
+async def on_batch_start_deny(call: CallbackQuery) -> None:
+    """Admin denied a large-batch request."""
+    if not settings.ADMIN_ID or call.from_user.id != settings.ADMIN_ID:
+        await call.answer()
+        return
+    target_id = int(call.data.split(":")[-1])
+    pending = _hcommon._pending_batch_starts.pop(target_id, None)
+    if pending is None:
+        await call.answer("Запрос уже обработан или устарел.", show_alert=True)
+        return
+    await call.answer("Отклонено")
+    try:
+        await call.message.edit_text(call.message.text + "\n\n🚫 Отклонено.", reply_markup=None)
+    except Exception:
+        pass
+    try:
+        await pending["state"].clear()
+    except Exception:
+        pass
+    try:
+        await pending["call"].message.bot.send_message(
+            target_id, "🚫 Администратор отклонил загрузку этого плейлиста."
+        )
+    except Exception as exc:
+        log.warning("Failed to notify user of batch denial: %s", exc)
 
 
 # ── SC: Service selection ─────────────────────────────────────────────────────
