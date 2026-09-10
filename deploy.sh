@@ -19,7 +19,7 @@ $SSH "cd $REMOTE_DIR && docker build -f Dockerfile.prod -t $IMAGE ."
 
 echo "[4/6] Replace container..."
 $SSH "docker rm -f $CONTAINER 2>/dev/null || true"
-$SSH "docker run -d --name $CONTAINER --network host \
+$SSH "docker run -d --name $CONTAINER --network host --restart unless-stopped \
   -v $REMOTE_DIR/yt_cookies.txt:/app/yt_cookies.txt \
   -v $REMOTE_DIR/sc_cookies.txt:/app/sc_cookies.txt \
   -v $REMOTE_DIR/covers:/app/miniapp_dist/covers \
