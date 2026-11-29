@@ -39,6 +39,7 @@ from bot.keyboards import (
 from core.ym_source import YandexMusicSource
 from core import sc_downloader
 from core.sc_downloader import SCResult
+from core.metadata_resolver import enrich_query_metadata
 from core.resolver import (
     TrackFetchResult,
     default_resolver,
@@ -431,19 +432,15 @@ async def on_sc_batch_from_ym(call: CallbackQuery, state: FSMContext) -> None:
 @router.message(SCSearchFlow.sc_search_query)
 async def on_sc_search_query(message: Message, state: FSMContext) -> None:
     user_id, username = _get_user_info(message)
-
     if not message.text:
         await message.answer("❌ Нужно отправить текстовый запрос.", reply_markup=sc_cancel_keyboard())
         return
-
     query = message.text.strip()
-
     status_msg = await message.answer("🔍 Ищу в базе…")
     set_active_msg(user_id, status_msg.message_id)
     cache_hits = await search_cache_fuzzy(query)
     if cache_hits:
-        await state.update_data(cache_pending_query=query, cache_fallback_source="sc",
-                                cache_hits=cache_hits)
+        await state.update_data(cache_pending_query=query, cache_fallback_source="sc", cache_hits=cache_hits)
         await state.set_state(SCSearchFlow.sc_cache_results)
         lines = "\n".join(
             f"• <b>{h['artist']} — {h['title']}</b>" if (h.get('artist') or h.get('title'))
@@ -456,47 +453,7 @@ async def on_sc_search_query(message: Message, state: FSMContext) -> None:
             reply_markup=cache_results_keyboard(cache_hits, "sc"),
         )
         return
-
-    await status_msg.edit_text("🔍 Ищу на SoundCloud…")
-
-    try:
-        results = await search_with_proxy_rotation(query, max_results=5, bot=message.bot)
-    except Exception as e:
-        log.exception("SC search error user=%s: %s", user_id, e)
-        await state.update_data(sc_yt_fallback_query=query)
-        await status_msg.edit_text(
-            f"😔 SoundCloud недоступен.\n\nПопробовать найти <b>{query}</b> на YouTube?",
-            parse_mode="HTML",
-            reply_markup=yt_fallback_keyboard(),
-        )
-        await state.set_state(SCSearchFlow.sc_menu)
-        return
-
-    if not results:
-        await status_msg.edit_text(
-            "😔 Ничего не найдено. Попробуй другой запрос.",
-            reply_markup=sc_cancel_keyboard(),
-        )
-        return
-
-    best = pick_best_candidate(query, results, provider="sc", min_score=80.0)
-    if best is not None:
-        pre_cached = await get_cached_file_id(_make_cache_key(best.artist, best.title))
-        await status_msg.edit_text(
-            f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{best.artist} — {best.title}</b>…",
-            parse_mode="HTML",
-        )
-        await _sc_download_and_send(status_msg, state, best, user_id, return_to_menu=True, username=username)
-    else:
-        await state.update_data(sc_search_results=[
-            {"url": r.url, "title": r.title, "artist": r.artist, "duration": r.duration}
-            for r in results
-        ])
-        await status_msg.edit_text(
-            "🔍 Точного совпадения не найдено. Выбери трек из результатов:",
-            reply_markup=sc_results_keyboard(results),
-        )
-        await state.set_state(SCSearchFlow.sc_search_results)
+    await _run_search_after_cache(status_msg, state, query, "sc", user_id, username)
 
 
 # ── SC: Pick from search results ──────────────────────────────────────────────
@@ -527,19 +484,15 @@ async def on_sc_pick(call: CallbackQuery, state: FSMContext) -> None:
 @router.message(SCSearchFlow.yt_search_query)
 async def on_yt_search_query(message: Message, state: FSMContext) -> None:
     user_id, username = _get_user_info(message)
-
     if not message.text:
         await message.answer("❌ Нужно отправить текст — название трека.", reply_markup=sc_cancel_keyboard())
         return
-
     query = message.text.strip()
-
     status_msg = await message.answer("🔍 Ищу в базе…")
     set_active_msg(user_id, status_msg.message_id)
     cache_hits = await search_cache_fuzzy(query)
     if cache_hits:
-        await state.update_data(cache_pending_query=query, cache_fallback_source="yt",
-                                cache_hits=cache_hits)
+        await state.update_data(cache_pending_query=query, cache_fallback_source="yt", cache_hits=cache_hits)
         await state.set_state(SCSearchFlow.sc_cache_results)
         lines = "\n".join(
             f"• <b>{h['artist']} — {h['title']}</b>" if (h.get('artist') or h.get('title'))
@@ -552,38 +505,7 @@ async def on_yt_search_query(message: Message, state: FSMContext) -> None:
             reply_markup=cache_results_keyboard(cache_hits, "yt"),
         )
         return
-
-    await status_msg.edit_text("🔍 Ищу на YouTube…")
-
-    try:
-        results = await sc_downloader.search_youtube(query, max_results=5)
-    except Exception as e:
-        log.exception("YT search failed user=%s query=%r: %s", user_id, query, e)
-        await status_msg.edit_text("❌ Ошибка поиска. Попробуй ещё раз.", reply_markup=sc_cancel_keyboard())
-        return
-
-    if not results:
-        await status_msg.edit_text("😔 Ничего не найдено. Попробуй другой запрос.", reply_markup=sc_cancel_keyboard())
-        return
-
-    best = pick_best_candidate(query, results, provider="yt", min_score=80.0)
-    if best is not None:
-        pre_cached = await get_cached_file_id(_make_cache_key(best.artist, best.title))
-        await status_msg.edit_text(
-            f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{best.artist} — {best.title}</b>…",
-            parse_mode="HTML",
-        )
-        await _sc_download_and_send(status_msg, state, best, user_id, return_to_menu=True, username=username, source="yt")
-    else:
-        await state.update_data(yt_search_results=[
-            {"url": r.url, "title": r.title, "artist": r.artist, "duration": r.duration}
-            for r in results
-        ])
-        await status_msg.edit_text(
-            "🔍 Точного совпадения не найдено. Выбери трек из результатов:",
-            reply_markup=sc_results_keyboard(results),
-        )
-        await state.set_state(SCSearchFlow.yt_search_results)
+    await _run_search_after_cache(status_msg, state, query, "yt", user_id, username)
 
 
 # ── YouTube: Pick from search results ─────────────────────────────────────────
@@ -670,16 +592,37 @@ async def _run_search_after_cache(
     user_id: int,
     username: str,
 ) -> None:
-    """Run SC or YT search after a cache miss or stale file_id. Edits status_msg in place."""
+    """Enrich free-text query with canonical metadata (Deezer/iTunes) then search SC or YT."""
+    enriched = await enrich_query_metadata(query)
+    c_artist = enriched["artist"] if enriched else ""
+    c_title = enriched["title"] if enriched else ""
+    c_dur = enriched.get("duration") if enriched else None
+    c_cover = enriched.get("cover_url", "") if enriched else ""
+    search_q = f"{c_artist} {c_title}".strip() if (c_artist and c_title) else query
+
+    if enriched and (c_artist or c_title):
+        exact_cached = await get_cached_file_id(_make_cache_key(c_artist, c_title))
+        if exact_cached:
+            canon_result = SCResult(url="", artist=c_artist, title=c_title, duration=c_dur or 0)
+            await status_msg.edit_text(
+                f"⚡ Нашёл в базе: <b>{c_artist} — {c_title}</b>…",
+                parse_mode="HTML",
+            )
+            await _sc_download_and_send(
+                status_msg, state, canon_result, user_id, return_to_menu=True, username=username, source=source,
+                canonical_artist=c_artist, canonical_title=c_title, canonical_cover_url=c_cover,
+            )
+            return
+
     if source == "sc":
         await status_msg.edit_text("🔍 Ищу на SoundCloud…")
         try:
-            results = await search_with_proxy_rotation(query, max_results=5, bot=status_msg.bot)
+            results = await search_with_proxy_rotation(search_q, max_results=5, bot=status_msg.bot)
         except Exception as e:
             log.exception("SC search error user=%s: %s", user_id, e)
-            await state.update_data(sc_yt_fallback_query=query)
+            await state.update_data(sc_yt_fallback_query=search_q)
             await status_msg.edit_text(
-                f"😔 SoundCloud недоступен.\n\nПопробовать найти <b>{query}</b> на YouTube?",
+                f"😔 SoundCloud недоступен.\n\nПопробовать найти <b>{search_q}</b> на YouTube?",
                 parse_mode="HTML",
                 reply_markup=yt_fallback_keyboard(),
             )
@@ -688,14 +631,22 @@ async def _run_search_after_cache(
         if not results:
             await status_msg.edit_text("😔 Ничего не найдено.", reply_markup=sc_cancel_keyboard())
             return
-        best = pick_best_candidate(query, results, provider="sc", min_score=80.0)
+        best = pick_best_candidate(
+            search_q, results, provider="sc", min_score=78.0,
+            expected_duration=c_dur, req_artist=c_artist, req_title=c_title,
+        )
         if best is not None:
-            pre_cached = await get_cached_file_id(_make_cache_key(best.artist, best.title))
+            disp_artist = c_artist or best.artist
+            disp_title = c_title or best.title
+            pre_cached = await get_cached_file_id(_make_cache_key(disp_artist, disp_title))
             await status_msg.edit_text(
-                f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{best.artist} — {best.title}</b>…",
+                f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{disp_artist} — {disp_title}</b>…",
                 parse_mode="HTML",
             )
-            await _sc_download_and_send(status_msg, state, best, user_id, return_to_menu=True, username=username)
+            await _sc_download_and_send(
+                status_msg, state, best, user_id, return_to_menu=True, username=username, source="sc",
+                canonical_artist=c_artist, canonical_title=c_title, canonical_cover_url=c_cover,
+            )
         else:
             await state.update_data(sc_search_results=[
                 {"url": r.url, "title": r.title, "artist": r.artist, "duration": r.duration}
@@ -709,7 +660,7 @@ async def _run_search_after_cache(
     else:
         await status_msg.edit_text("🔍 Ищу на YouTube…")
         try:
-            results = await sc_downloader.search_youtube(query, max_results=5)
+            results = await sc_downloader.search_youtube(search_q, max_results=5)
         except Exception as e:
             log.exception("YT search error user=%s: %s", user_id, e)
             await status_msg.edit_text("❌ Ошибка поиска. Попробуй ещё раз.", reply_markup=sc_cancel_keyboard())
@@ -717,14 +668,22 @@ async def _run_search_after_cache(
         if not results:
             await status_msg.edit_text("😔 Ничего не найдено.", reply_markup=sc_cancel_keyboard())
             return
-        best = pick_best_candidate(query, results, provider="yt", min_score=80.0)
+        best = pick_best_candidate(
+            search_q, results, provider="yt", min_score=78.0,
+            expected_duration=c_dur, req_artist=c_artist, req_title=c_title,
+        )
         if best is not None:
-            pre_cached = await get_cached_file_id(_make_cache_key(best.artist, best.title))
+            disp_artist = c_artist or best.artist
+            disp_title = c_title or best.title
+            pre_cached = await get_cached_file_id(_make_cache_key(disp_artist, disp_title))
             await status_msg.edit_text(
-                f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{best.artist} — {best.title}</b>…",
+                f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{disp_artist} — {disp_title}</b>…",
                 parse_mode="HTML",
             )
-            await _sc_download_and_send(status_msg, state, best, user_id, return_to_menu=True, username=username, source="yt")
+            await _sc_download_and_send(
+                status_msg, state, best, user_id, return_to_menu=True, username=username, source="yt",
+                canonical_artist=c_artist, canonical_title=c_title, canonical_cover_url=c_cover,
+            )
         else:
             await state.update_data(yt_search_results=[
                 {"url": r.url, "title": r.title, "artist": r.artist, "duration": r.duration}
@@ -1679,23 +1638,32 @@ async def _sc_download_and_send(
     return_to_menu: bool = True,
     username: str | None = None,
     source: str = "sc",
+    canonical_artist: str = "",
+    canonical_title: str = "",
+    canonical_cover_url: str = "",
 ) -> None:
-    cache_key = _make_cache_key(result.artist, result.title)
+    disp_artist = (canonical_artist or result.artist or "").strip()
+    disp_title = (canonical_title or result.title or "").strip()
+    cache_key = _make_cache_key(disp_artist, disp_title) if (disp_artist or disp_title) else None
     cached_file_id = await get_cached_file_id(cache_key) if cache_key else None
+    if not cached_file_id and (canonical_artist or canonical_title) and (result.artist or result.title):
+        raw_key = _make_cache_key(result.artist, result.title)
+        if raw_key and raw_key != cache_key:
+            cached_file_id = await get_cached_file_id(raw_key)
 
     if cached_file_id:
         try:
             sent_msg = await msg.answer_audio(
                 audio=cached_file_id,
-                title=result.title,
-                performer=result.artist,
+                title=disp_title,
+                performer=disp_artist,
                 reply_markup=track_feedback_keyboard(cache_key) if cache_key else None,
             )
-            asyncio.create_task(log_track_sent(user_id, cached_file_id, result.artist, result.title, source,
+            asyncio.create_task(log_track_sent(user_id, cached_file_id, disp_artist, disp_title, source,
                 (sent_msg.audio.duration if sent_msg and sent_msg.audio else None) or result.duration,
                 sent_msg.audio.thumbnail.file_id if sent_msg and sent_msg.audio and sent_msg.audio.thumbnail else None))
             await log_event(user_id, username, f"{source}_search", "success",
-                      track_count=1, detail=f"{result.artist} — {result.title}")
+                      track_count=1, detail=f"{disp_artist} — {disp_title}")
             try:
                 await msg.delete()
             except Exception:
@@ -1753,6 +1721,16 @@ async def _sc_download_and_send(
         return
 
     cover_path = meta.pop("cover_path", "") or None
+    if canonical_artist or canonical_title or canonical_cover_url:
+        cover_path = (
+            await sc_downloader.apply_canonical_metadata(
+                path,
+                disp_artist,
+                disp_title,
+                cover_url=canonical_cover_url,
+                existing_cover_path=cover_path or "",
+            )
+        ) or None
 
     # Upload to MinIO (MD5 dedup)
     _s3_key: str | None = None
@@ -1763,7 +1741,7 @@ async def _sc_download_and_send(
 
     try:
         await msg.edit_text(
-            f"⏳ Выгружаю трек: <b>{result.artist} — {result.title}</b>…",
+            f"⏳ Выгружаю трек: <b>{disp_artist} — {disp_title}</b>…",
             parse_mode="HTML",
         )
     except Exception:
@@ -1772,9 +1750,9 @@ async def _sc_download_and_send(
     try:
         actual_dur = meta.get("duration") or result.duration or None
         sent_msg = await msg.answer_audio(
-            audio=FSInputFile(path, filename=f"{result.artist} - {result.title}.mp3"),
-            title=meta.get("title") or result.title,
-            performer=meta.get("artist") or result.artist,
+            audio=FSInputFile(path, filename=f"{disp_artist} - {disp_title}.mp3"),
+            title=canonical_title or meta.get("title") or result.title,
+            performer=canonical_artist or meta.get("artist") or result.artist,
             duration=actual_dur,
             thumbnail=FSInputFile(cover_path) if cover_path else None,
             reply_markup=track_feedback_keyboard(cache_key) if cache_key else None,
@@ -1784,8 +1762,8 @@ async def _sc_download_and_send(
                 cache_key,
                 sent_msg.audio.file_id,
                 "manual",
-                artist=result.artist,
-                title=result.title,
+                artist=disp_artist,
+                title=disp_title,
                 duration=actual_dur,
                 provider=source,
                 source_url=result.url,
@@ -1793,11 +1771,11 @@ async def _sc_download_and_send(
         if _s3_key and sent_msg and sent_msg.audio:
             asyncio.create_task(save_object_key(sent_msg.audio.file_id, _s3_key))
         if sent_msg and sent_msg.audio:
-            asyncio.create_task(log_track_sent(user_id, sent_msg.audio.file_id, result.artist, result.title, source,
+            asyncio.create_task(log_track_sent(user_id, sent_msg.audio.file_id, disp_artist, disp_title, source,
                 meta.get("duration") or result.duration,
                 sent_msg.audio.thumbnail.file_id if sent_msg.audio.thumbnail else None))
         await log_event(user_id, username, f"{source}_search", "success",
-                  track_count=1, detail=f"{result.artist} — {result.title}")
+                  track_count=1, detail=f"{disp_artist} — {disp_title}")
         try:
             await msg.delete()
         except Exception:
@@ -2040,8 +2018,8 @@ async def _run_batch_download(
                     actual_dur = r.meta.get("duration") or r.duration or None
                     sent_msg = await progress_msg.answer_audio(
                         audio=FSInputFile(r.path, filename=f"{r.artist} - {r.title}.mp3"),
-                        title=r.meta.get("title") or r.title,
-                        performer=r.meta.get("artist") or r.artist,
+                        title=r.title or r.meta.get("title"),
+                        performer=r.artist or r.meta.get("artist"),
                         duration=actual_dur,
                         thumbnail=FSInputFile(r.cover_path) if r.cover_path else None,
                         reply_markup=track_feedback_keyboard(r.cache_key) if r.cache_key else None,

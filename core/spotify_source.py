@@ -41,10 +41,13 @@ def _collect_tracks(items: list) -> list[dict]:
             continue
         artist = ", ".join(a["name"] for a in t.get("artists", []))
         dur_ms = t.get("duration_ms")
+        images = (t.get("album") or {}).get("images") or []
+        cover_url = images[0].get("url", "") if images else ""
         tracks.append({
             "artist": artist,
             "title": t["name"],
             "duration": int(dur_ms // 1000) if dur_ms else None,
+            "cover_url": cover_url,
         })
     if skipped_types:
         log.info("Spotify _collect_tracks: skipped %d items by type: %s",
@@ -75,11 +78,18 @@ def fetch_spotify_embed_sync(item_type: str, item_id: str) -> tuple[str, list[di
     if not entity:
         raise ValueError("Spotify embed entity empty")
 
+    vis_imgs = (entity.get("visualIdentity") or {}).get("image") or []
+    embed_cover = vis_imgs[-1].get("url", "") if vis_imgs else ""
     if item_type == "track":
         artists = ", ".join(a.get("name", "") for a in (entity.get("artists") or []) if a.get("name"))
         title = (entity.get("title") or entity.get("name") or "").strip()
         dur_ms = entity.get("duration")
-        return title, [{"artist": artists, "title": title, "duration": int(dur_ms // 1000) if dur_ms else None}]
+        return title, [{
+            "artist": artists,
+            "title": title,
+            "duration": int(dur_ms // 1000) if dur_ms else None,
+            "cover_url": embed_cover,
+        }]
 
     title = entity.get("name") or entity.get("title") or f"Spotify {item_type.title()}"
     tracks: list[dict] = []
@@ -157,6 +167,8 @@ class SpotifySource:
         ))
         album = sp.album(album_id)
         title = album.get("name", "Spotify Album")
+        album_imgs = album.get("images") or []
+        album_cover = album_imgs[0].get("url", "") if album_imgs else ""
         tracks: list[dict] = []
         results = sp.album_tracks(album_id, limit=50)
         while results:
@@ -169,6 +181,7 @@ class SpotifySource:
                     "artist": artist,
                     "title": item["name"],
                     "duration": int(dur_ms // 1000) if dur_ms else None,
+                    "cover_url": album_cover,
                 })
             results = sp.next(results) if results.get("next") else None
         return title, tracks
@@ -185,7 +198,7 @@ class SpotifySource:
         tracks = []
         results = sp.playlist_items(
             playlist_id, limit=100,
-            fields="next,items(track(name,artists,type,duration_ms))",
+            fields="next,items(track(name,artists,type,duration_ms,album(images)))",
         )
         while results:
             tracks.extend(_collect_tracks(results.get("items", [])))
@@ -210,10 +223,12 @@ class SpotifySource:
         t = sp.track(track_id)
         artist = ", ".join(a["name"] for a in t.get("artists", []))
         dur_ms = t.get("duration_ms")
+        imgs = (t.get("album") or {}).get("images") or []
         return {
             "artist": artist,
             "title": t.get("name", ""),
             "duration": int(dur_ms // 1000) if dur_ms else None,
+            "cover_url": imgs[0].get("url", "") if imgs else "",
         }
 
     async def get_track(self, url_or_id: str) -> dict:

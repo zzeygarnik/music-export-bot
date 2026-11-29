@@ -222,11 +222,16 @@ def _tracks_to_dicts(tracks) -> list[dict]:
         album = t.albums[0].title if t.albums else ""
         year = str(t.albums[0].year) if t.albums and t.albums[0].year else ""
         dur_ms = getattr(t, "duration_ms", None)
+        cover_uri = getattr(t, "cover_uri", None) or (
+            getattr(t.albums[0], "cover_uri", None) if t.albums else None
+        )
+        cover_url = f"https://{cover_uri.replace('%%', '600x600')}" if cover_uri else ""
         result.append({
             "artist": artists,
             "title": t.title or "Без названия",
             "album": album,
             "year": year,
             "duration": int(dur_ms // 1000) if dur_ms else None,
+            "cover_url": cover_url,
         })
     return result

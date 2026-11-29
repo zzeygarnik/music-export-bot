@@ -356,8 +356,8 @@ async def _download_resolved_track(call: CallbackQuery, state: FSMContext, track
     try:
         sent_msg = await status_msg.answer_audio(
             audio=FSInputFile(res.path, filename=f"{artist} - {title}.mp3"),
-            title=res.meta.get("title") or title,
-            performer=res.meta.get("artist") or artist,
+            title=title or res.meta.get("title"),
+            performer=artist or res.meta.get("artist"),
             duration=actual_dur,
             thumbnail=FSInputFile(res.cover_path) if res.cover_path else None,
             reply_markup=track_feedback_keyboard(res.cache_key) if res.cache_key else None,

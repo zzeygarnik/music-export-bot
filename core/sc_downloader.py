@@ -443,6 +443,43 @@ async def _embed_cover_async(path: str, thumbnail_url: str) -> str:
     return cover_path
 
 
+def _write_tags_sync(path: str, artist: str, title: str) -> None:
+    try:
+        import mutagen
+        audio = mutagen.File(path, easy=True)
+        if audio is not None:
+            if title:
+                audio["title"] = title
+            if artist:
+                audio["artist"] = artist
+            audio.save()
+    except Exception:
+        pass
+
+
+async def apply_canonical_metadata(
+    path: str,
+    artist: str,
+    title: str,
+    *,
+    cover_url: str = "",
+    existing_cover_path: str = "",
+) -> str:
+    """Write canonical artist/title tags and prefer official square cover_url if available."""
+    if artist or title:
+        await asyncio.to_thread(_write_tags_sync, path, artist, title)
+    if cover_url:
+        new_cover = await _embed_cover_async(path, cover_url)
+        if new_cover:
+            if existing_cover_path and existing_cover_path != new_cover and os.path.exists(existing_cover_path):
+                try:
+                    os.remove(existing_cover_path)
+                except OSError:
+                    pass
+            return new_cover
+    return existing_cover_path
+
+
 def _write_bytes_sync(path: str, data: bytes) -> None:
     with open(path, "wb") as f:
         f.write(data)

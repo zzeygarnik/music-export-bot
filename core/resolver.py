@@ -370,6 +370,17 @@ class TrackResolver:
                         continue
 
                     cover_path = meta.pop("cover_path", "") or None
+                    cover_url = (track.get("cover_url") or "").strip()
+                    if artist or title or cover_url:
+                        cover_path = (
+                            await sc_downloader.apply_canonical_metadata(
+                                path,
+                                artist,
+                                title,
+                                cover_url=cover_url,
+                                existing_cover_path=cover_path or "",
+                            )
+                        ) or None
                     return TrackFetchResult(
                         track=track, artist=artist, title=title, cache_key=cache_key,
                         path=path, meta=meta, cached_file_id=None, cover_path=cover_path,
@@ -405,6 +416,17 @@ class TrackResolver:
                 path, meta = await sc_downloader.download(direct_url, user_id)
                 provider = "direct"
             cover_path = meta.pop("cover_path", "") or None
+            cover_url = (track.get("cover_url") or "").strip()
+            if artist or title or cover_url:
+                cover_path = (
+                    await sc_downloader.apply_canonical_metadata(
+                        path,
+                        artist,
+                        title,
+                        cover_url=cover_url,
+                        existing_cover_path=cover_path or "",
+                    )
+                ) or None
             return TrackFetchResult(
                 track=track, artist=artist, title=title, cache_key=cache_key,
                 path=path, meta=meta, cached_file_id=None, cover_path=cover_path,
@@ -426,15 +448,21 @@ def pick_best_candidate(
     *,
     provider: str,
     min_score: float = 80.0,
+    expected_duration: int | None = None,
+    req_artist: str = "",
+    req_title: str = "",
 ) -> SCResult | None:
     """Return highest-scoring duration-valid candidate if above min_score, else None."""
     best: SCResult | None = None
     best_score = -1.0
     q_low = query.lower()
+    t_arg = req_title or query
     for r in results:
-        if not is_duration_compatible(None, r.duration, provider=provider):
+        if not is_duration_compatible(expected_duration, r.duration, provider=provider):
             continue
-        s = score_candidate("", query, None, r, provider=provider)
+        s = score_candidate(req_artist, t_arg, expected_duration, r, provider=provider)
+        if s is None and expected_duration is not None:
+            continue
         score = s if s is not None else fuzz.token_sort_ratio(q_low, f"{r.artist} {r.title}".lower())
         if score > best_score:
             best_score = score

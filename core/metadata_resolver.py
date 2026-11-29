@@ -29,6 +29,12 @@ _RE_APPLE_SONG = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?song/[^/\s]+/(\d
 _RE_APPLE_ALBUM = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?album/[^/\s]+/(\d+)")
 _RE_YM_TRACK = re.compile(r"music\.yandex\.(?:ru|com)/album/(\d+)/track/(\d+)")
 
+_VARIANT_KEYWORDS = (
+    "slowed", "reverb", "nightcore", "8d", "sped up", "karaoke",
+    "instrumental", "remix", "bootleg", "mashup", "live", "acoustic",
+    "cover", "concert", "mix", "edit",
+)
+
 
 def _http_get_json_sync(url: str, timeout: int = 10) -> dict[str, Any]:
     req = urllib.request.Request(url, headers={"User-Agent": _UA})
@@ -58,7 +64,9 @@ def _deezer_track_sync(track_id: str) -> dict:
     artist = (data.get("artist") or {}).get("name") or ""
     title = data.get("title") or ""
     duration = int(data["duration"]) if data.get("duration") else None
-    return {"artist": artist, "title": title, "duration": duration}
+    album_obj = data.get("album") or {}
+    cover_url = album_obj.get("cover_xl") or album_obj.get("cover_big") or ""
+    return {"artist": artist, "title": title, "duration": duration, "cover_url": cover_url}
 
 
 def _deezer_collection_sync(kind: str, col_id: str) -> tuple[str, list[dict]]:
@@ -66,6 +74,7 @@ def _deezer_collection_sync(kind: str, col_id: str) -> tuple[str, list[dict]]:
     if data.get("error"):
         raise ValueError(data["error"].get("message", f"Deezer {kind} error"))
     title = data.get("title") or f"Deezer {kind}"
+    col_cover = data.get("cover_xl") or data.get("cover_big") or ""
     tracks_obj = data.get("tracks") or {}
     items = list(tracks_obj.get("data") or [])
     next_url = tracks_obj.get("next")
@@ -78,11 +87,14 @@ def _deezer_collection_sync(kind: str, col_id: str) -> tuple[str, list[dict]]:
     for item in items:
         t_title = (item.get("title") or "").strip()
         t_artist = ((item.get("artist") or {}).get("name") or "").strip()
+        album_obj = item.get("album") or {}
+        t_cover = album_obj.get("cover_xl") or album_obj.get("cover_big") or col_cover
         if t_title:
             tracks.append({
                 "artist": t_artist,
                 "title": t_title,
                 "duration": int(item["duration"]) if item.get("duration") else None,
+                "cover_url": t_cover,
             })
     return title, tracks
 
@@ -106,10 +118,12 @@ def _apple_track_sync(track_id: str, country: str = "us") -> dict:
     for r in results:
         if r.get("wrapperType") == "track" or r.get("kind") == "song":
             dur_ms = r.get("trackTimeMillis")
+            art = (r.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
             return {
                 "artist": (r.get("artistName") or "").strip(),
                 "title": (r.get("trackName") or "").strip(),
                 "duration": int(dur_ms // 1000) if dur_ms else None,
+                "cover_url": art,
             }
     raise ValueError("Трек не найден в Apple Music.")
 
@@ -129,11 +143,13 @@ def _apple_album_sync(album_id: str, country: str = "us") -> tuple[str, list[dic
             t_title = (r.get("trackName") or "").strip()
             t_artist = (r.get("artistName") or "").strip()
             dur_ms = r.get("trackTimeMillis")
+            art = (r.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
             if t_title:
                 tracks.append({
                     "artist": t_artist,
                     "title": t_title,
                     "duration": int(dur_ms // 1000) if dur_ms else None,
+                    "cover_url": art,
                 })
     return album_title, tracks
 
@@ -214,3 +230,90 @@ async def resolve_collection_url(url: str) -> tuple[str, list[dict]]:
         return await src.get_playlist(norm)
 
     raise ValueError("Неподдерживаемая ссылка на альбом или плейлист.")
+
+
+def _pick_metadata_hit(query: str, candidates: list[dict]) -> dict | None:
+    from rapidfuzz import fuzz
+
+    q_low = query.lower().strip()
+    best_item: dict | None = None
+    best_score = 0.0
+    for c in candidates:
+        full = f"{c['artist']} {c['title']}".lower().strip()
+        if not full:
+            continue
+        score = max(
+            fuzz.token_sort_ratio(q_low, full),
+            fuzz.token_set_ratio(q_low, full) * 0.9,
+        )
+        if score > best_score:
+            best_score = score
+            best_item = c
+    if best_item and best_score >= 68.0:
+        return best_item
+    return None
+
+
+def _search_deezer_sync(query: str) -> list[dict]:
+    url = "https://api.deezer.com/search?" + urllib.parse.urlencode({"q": query, "limit": 5})
+    data = _http_get_json_sync(url, timeout=4)
+    out: list[dict] = []
+    for item in (data.get("data") or []):
+        title = (item.get("title") or "").strip()
+        artist = ((item.get("artist") or {}).get("name") or "").strip()
+        album = item.get("album") or {}
+        cover = album.get("cover_xl") or album.get("cover_big") or ""
+        if artist and title:
+            out.append({
+                "artist": artist,
+                "title": title,
+                "duration": int(item["duration"]) if item.get("duration") else None,
+                "cover_url": cover,
+            })
+    return out
+
+
+def _search_itunes_sync(query: str) -> list[dict]:
+    url = "https://itunes.apple.com/search?" + urllib.parse.urlencode({
+        "term": query, "media": "music", "entity": "song", "limit": 5,
+    })
+    data = _http_get_json_sync(url, timeout=4)
+    out: list[dict] = []
+    for item in (data.get("results") or []):
+        title = (item.get("trackName") or "").strip()
+        artist = (item.get("artistName") or "").strip()
+        dur_ms = item.get("trackTimeMillis")
+        cover = (item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
+        if artist and title:
+            out.append({
+                "artist": artist,
+                "title": title,
+                "duration": int(dur_ms // 1000) if dur_ms else None,
+                "cover_url": cover,
+            })
+    return out
+
+
+async def enrich_query_metadata(query: str) -> dict | None:
+    """Resolve canonical artist/title/duration/cover_url for a free-text song query.
+
+    Uses Deezer Public Search first (~250ms), falling back to iTunes Search.
+    Skips queries requesting edits/remixes (slowed/reverb/remix/live/etc.) so
+    custom versions aren't normalized back to the studio cut.
+    """
+    q = (query or "").strip()
+    if len(q) < 3 or "http://" in q or "https://" in q:
+        return None
+    q_low = q.lower()
+    if any(kw in q_low for kw in _VARIANT_KEYWORDS):
+        return None
+
+    for fetcher in (_search_deezer_sync, _search_itunes_sync):
+        try:
+            candidates = await asyncio.wait_for(asyncio.to_thread(fetcher, q), timeout=4.0)
+            hit = _pick_metadata_hit(q, candidates)
+            if hit:
+                return hit
+        except Exception as e:
+            log.debug("enrich_query_metadata %s failed query=%r: %s", fetcher.__name__, q, e)
+    return None
