@@ -198,7 +198,7 @@ def track_feedback_keyboard(cache_key: str) -> InlineKeyboardMarkup:
     import hashlib
     key_hash = hashlib.md5(cache_key.encode()).hexdigest()[:16]
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="👎 Не тот трек", callback_data=f"bt:{key_hash}")]
+        [InlineKeyboardButton(text="Не тот трек?", callback_data=f"bt:{key_hash}")]
     ])
 
 

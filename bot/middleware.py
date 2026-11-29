@@ -17,6 +17,7 @@ _ETERNAL_CALLBACK_PREFIXES = (
     "batch_req:approve:", "batch_req:reject:", "batch_req:send",
     # Post-tagging choice buttons — FSM already cleared, no active flow to protect
     "audio_tag:tag_another", "audio_tag:to_menu",
+    "bt:",
 )
 
 

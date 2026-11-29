@@ -2184,6 +2184,7 @@ async def on_bad_track(call: CallbackQuery, state: FSMContext) -> None:
         f"🗑 Удалил неверный кэш для <b>{artist} — {title}</b>.\n🔍 Ищу другие варианты на YouTube…",
         parse_mode="HTML",
     )
+    set_active_msg(call.from_user.id, status_msg.message_id)
     try:
         results = await sc_downloader.search_youtube(query, max_results=5)
     except Exception as e:
