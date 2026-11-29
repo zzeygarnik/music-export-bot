@@ -198,30 +198,48 @@ def _search_sync(query: str, max_results: int = 5, platform: str = "sc") -> list
     return results
 
 
-def _download_sync(url: str, output_template: str) -> tuple[str, dict]:
+def _yt_extract_with_cookie_fallback(
+    url: str,
+    base_opts: dict,
+    *,
+    download: bool,
+) -> dict | None:
+    """Run yt-dlp extract_info; for YouTube try without cookies first to avoid SABR-only accounts,
+    falling back to YT cookies if anonymous extraction fails (e.g. age/bot check)."""
     import yt_dlp
 
+    is_yt = _is_youtube_url(url)
+    cookie_opts = _yt_cookie_opts() if is_yt else _cookie_opts()
+    attempts = [{}, cookie_opts] if (is_yt and cookie_opts) else ([{}] if is_yt else [cookie_opts])
+
+    for idx, extra_opts in enumerate(attempts):
+        try:
+            with yt_dlp.YoutubeDL({**base_opts, **extra_opts}) as ydl:
+                return ydl.extract_info(url, download=download)
+        except yt_dlp.utils.DownloadError as e:
+            if _is_ban_error(str(e)) or idx == len(attempts) - 1:
+                if _is_ban_error(str(e)):
+                    _raise_ban_or_geo(str(e), e)
+                raise
+            log.info("YT extraction without cookies failed (%s), retrying with yt_cookies", e)
+
+
+def _download_sync(url: str, output_template: str) -> tuple[str, dict]:
     # No FFmpegExtractAudio — SoundCloud already serves mp3/m4a natively.
     # Re-encoding adds CPU time and inflates file size without quality gain.
     # For YouTube: prefer format 140 (native m4a/128kbps) — WebM/Opus breaks
     # seeking on iOS Telegram. m4a is always seekable.
-    yt_audio_format = "140/bestaudio[ext=m4a]/bestaudio" if _is_youtube_url(url) else "bestaudio/best"
-    opts = {
+    is_yt = _is_youtube_url(url)
+    yt_audio_format = "140/bestaudio[ext=m4a]/bestaudio/best" if is_yt else "bestaudio/best"
+    base_opts = {
         "quiet": True,
         "no_warnings": True,
         "format": yt_audio_format,
         "outtmpl": output_template + ".%(ext)s",
         **_url_proxy_opts(url),
-        **(_yt_cookie_opts() if _is_youtube_url(url) else _cookie_opts()),
-        **(_yt_js_opts() if _is_youtube_url(url) else {}),
+        **(_yt_js_opts() if is_yt else {}),
     }
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except yt_dlp.utils.DownloadError as e:
-        if _is_ban_error(str(e)):
-            _raise_ban_or_geo(str(e), e)
-        raise
+    info = _yt_extract_with_cookie_fallback(url, base_opts, download=True)
 
     ext = (info.get("ext") or "mp3") if info else "mp3"
     meta: dict = {}
@@ -234,24 +252,17 @@ def _download_sync(url: str, output_template: str) -> tuple[str, dict]:
 
 
 def _extract_url_info_sync(url: str) -> dict:
-    import yt_dlp
-
     # extract_flat="in_playlist" → single tracks fully resolved, playlist entries flattened
-    opts = {
+    is_yt = _is_youtube_url(url)
+    base_opts = {
         "quiet": True,
         "no_warnings": True,
         "extract_flat": "in_playlist",
+        **({"format": "140/bestaudio[ext=m4a]/bestaudio/best"} if is_yt else {}),
         **_url_proxy_opts(url),
-        **(_yt_cookie_opts() if _is_youtube_url(url) else _cookie_opts()),
-        **(_yt_js_opts() if _is_youtube_url(url) else {}),
+        **(_yt_js_opts() if is_yt else {}),
     }
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        if _is_ban_error(str(e)):
-            _raise_ban_or_geo(str(e), e)
-        raise
+    info = _yt_extract_with_cookie_fallback(url, base_opts, download=False)
     return info or {}
 
 

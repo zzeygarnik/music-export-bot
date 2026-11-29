@@ -94,6 +94,42 @@ class _TrackFetchResult:
     yt_errors: int = 0
 
 
+def _strip_artist_prefix(artist: str, title: str) -> str:
+    """Strip redundant leading '<artist> - ' or '<artist> — ' from YouTube-style titles."""
+    if not artist or not title:
+        return title
+    low_t = title.lower()
+    low_a = artist.lower()
+    for sep in (" - ", " — ", " – "):
+        prefix = low_a + sep
+        if low_t.startswith(prefix):
+            return title[len(prefix):].strip()
+    return title
+
+
+def _is_fuzzy_cache_match(req_artist: str, req_title: str, hit: dict) -> bool:
+    """Strict guard for batch fuzzy-cache hits: both title and artist must match."""
+    hit_artist = (hit.get("artist") or "").strip()
+    hit_title = (hit.get("title") or "").strip()
+    if not req_title or not hit_title:
+        return False
+
+    r_title = _strip_artist_prefix(req_artist, req_title).lower()
+    h_title = _strip_artist_prefix(hit_artist, hit_title).lower()
+    if not r_title or not h_title or fuzz.ratio(r_title, h_title) < 75:
+        return False
+
+    if req_artist:
+        if not hit_artist:
+            return False
+        r_art = req_artist.lower()
+        h_art = hit_artist.lower()
+        if max(fuzz.ratio(r_art, h_art), fuzz.token_set_ratio(r_art, h_art)) < 75:
+            return False
+
+    return True
+
+
 async def _fetch_track(
     track: dict,
     user_id: int,
@@ -105,38 +141,33 @@ async def _fetch_track(
     """Resolve one track: cache hit → instant return; otherwise acquire dl_sem and download."""
     artist    = (track.get("artist") or "").strip()
     title     = (track.get("title")  or "").strip()
-    cache_key = _make_cache_key(artist, title) if (artist or title) else None
+    clean_title = _strip_artist_prefix(artist, title)
+    cache_key = _make_cache_key(artist, clean_title) if (artist or clean_title) else None
+    raw_cache_key = _make_cache_key(artist, title) if (artist or title) else None
     direct_url = track.get("url")
 
     # ── Cache lookup (outside semaphore — cheap DB query) ─────────────────────
-    if cache_key and not skip_cache:
+    if (cache_key or raw_cache_key) and not skip_cache:
         try:
-            fid = await get_cached_file_id(cache_key)
+            fid = await get_cached_file_id(cache_key) if cache_key else None
+            matched_key = cache_key
+            if not fid and raw_cache_key and raw_cache_key != cache_key:
+                fid = await get_cached_file_id(raw_cache_key)
+                matched_key = raw_cache_key
             if fid:
                 return _TrackFetchResult(
-                    track=track, artist=artist, title=title, cache_key=cache_key,
+                    track=track, artist=artist, title=title, cache_key=matched_key,
                     path=None, meta={}, cached_file_id=fid,
                 )
         except Exception:
             pass
 
-    # ── Fuzzy cache fallback (no semaphore — cheap DB query) ──────────────────
-    if cache_key and not skip_cache and (artist or title):
+    # ── Fuzzy cache fallback (only when searching by metadata, never for direct URLs) ──
+    if cache_key and not skip_cache and not direct_url and (artist or title):
         try:
-            fuzzy_hits = await search_cache_fuzzy(f"{artist} {title}", threshold=82)
-            if fuzzy_hits:
-                hit = fuzzy_hits[0]
-                hit_title = (hit.get("title") or "").lower()
-                req_title = title.lower()
-                # token_set_ratio can give 85%+ when only artist matches and title is short
-                # (e.g. "crocodiller рис" vs "crocodiller story savelovskaya").
-                # Guard: require titles to be at least 60% similar. Use full-string ratio(),
-                # not partial_ratio() — partial_ratio scores the best-matching substring, so a
-                # short unrelated title (e.g. "Лав") can score 60%+ against a long title just by
-                # sharing a few characters in some window, wrongly reusing another track's cache
-                # entry (and its file_id) for this one.
-                title_ok = not (req_title and hit_title and fuzz.ratio(req_title, hit_title) < 60)
-                if title_ok:
+            fuzzy_hits = await search_cache_fuzzy(f"{artist} {clean_title}", threshold=82)
+            for hit in fuzzy_hits:
+                if _is_fuzzy_cache_match(artist, title, hit):
                     return _TrackFetchResult(
                         track=track, artist=artist, title=title, cache_key=cache_key,
                         path=None, meta={}, cached_file_id=hit["file_id"],
@@ -940,8 +971,9 @@ async def on_sc_url_input(message: Message, state: FSMContext) -> None:
             parse_mode="HTML",
         )
 
+    is_youtube = sc_downloader._is_youtube_url(url)
     try:
-        if sc_downloader._is_youtube_url(url):
+        if is_youtube:
             info = await extract_yt_url_info_with_proxy_rotation(url, message.bot, on_geo_block=_on_yt_geo_block)
         else:
             info = await sc_downloader.extract_url_info(url)
@@ -962,7 +994,8 @@ async def on_sc_url_input(message: Message, state: FSMContext) -> None:
             parse_mode="HTML",
         )
         await _sc_download_and_send(status_msg, state, result, user_id,
-                                    return_to_menu=True, username=username)
+                                    return_to_menu=True, username=username,
+                                    source="yt" if is_youtube else "sc")
     else:
         if not allow_playlist:
             await status_msg.edit_text(
@@ -1837,12 +1870,18 @@ async def _sc_download_and_send(
             path, meta = await download_with_proxy_rotation(result.url, user_id, msg.bot)
         else:
             try:
-                path, meta = await sc_downloader.download(result.url, user_id)
+                path, meta = await download_yt_with_proxy_rotation(result.url, user_id, msg.bot)
             finally:
                 reset_yt_proxy()
-    except sc_downloader.SCBanError:
-        log.warning("SC download ban, all proxies exhausted user=%s url=%s", user_id, result.url)
-        await log_event(user_id, username, "sc_search", "error", detail="ban_all_proxies")
+    except sc_downloader.SCBanError as e:
+        log.warning("%s download blocked user=%s url=%s: %s", source, user_id, result.url, e)
+        await log_event(user_id, username, f"{source}_search", "error", detail="ban_all_proxies")
+        if source == "yt":
+            await msg.edit_text(
+                "❌ YouTube заблокировал скачивание аудио с этого видео.",
+                reply_markup=sc_cancel_keyboard(),
+            )
+            return
         fallback_query = f"{result.artist} — {result.title}" if (result.artist and result.title) else (result.title or result.artist or "")
         await state.update_data(sc_yt_fallback_query=fallback_query)
         await msg.edit_text(
@@ -1852,7 +1891,7 @@ async def _sc_download_and_send(
         )
         return
     except Exception as e:
-        log.warning("SC download failed user=%s url=%s: %s", user_id, result.url, e)
+        log.warning("%s download failed user=%s url=%s: %s", source, user_id, result.url, e)
         await log_event(user_id, username, f"{source}_search", "error", detail="download_failed")
         if source == "sc":
             track_label = f"{result.artist} — {result.title}" if (result.artist or result.title) else result.url
@@ -1860,10 +1899,12 @@ async def _sc_download_and_send(
                 msg.bot, user_id, username,
                 f"Одиночное скачивание не удалось: {track_label}",
             ))
-        await msg.edit_text(
-            "❌ Не удалось скачать трек. Возможно, трек доступен только по подписке Go+.",
-            reply_markup=sc_cancel_keyboard(),
+        error_text = (
+            "❌ Не удалось скачать аудио с YouTube."
+            if source == "yt"
+            else "❌ Не удалось скачать трек. Возможно, трек доступен только по подписке Go+."
         )
+        await msg.edit_text(error_text, reply_markup=sc_cancel_keyboard())
         return
 
     cover_path = meta.pop("cover_path", "") or None

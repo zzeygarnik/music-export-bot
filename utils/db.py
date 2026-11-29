@@ -353,9 +353,13 @@ async def search_cache_fuzzy(query: str, threshold: int = 75) -> list[dict]:
     for r in rows:
         cache_key, file_id, artist, title = r[0], r[1], r[2], r[3]
         if title:
+            t_low = title.lower()
             full = f"{artist} {title}".lower()
+            # Only use partial_ratio when the cached title is at least as long as the query;
+            # otherwise a short title (e.g. "Blue") matches inside "drake blue tint" at 100.0.
+            title_score = fuzz.partial_ratio(q, t_low) if len(t_low) >= len(q) else fuzz.ratio(q, t_low)
             score = max(
-                fuzz.partial_ratio(q, title.lower()),
+                title_score,
                 fuzz.token_sort_ratio(q, full),
                 fuzz.token_set_ratio(q, full),
             )

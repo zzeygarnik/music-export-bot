@@ -703,7 +703,7 @@ async def _check_sc_cookies_task(bot: Bot) -> None:
             else:
                 # Step 2: test actual search
                 try:
-                    results = await sc_downloader.search("billie eilish", max_results=1)
+                    results = await sc_downloader.search("billie eilish", max_results=5)
                     if results:
                         log.info("SC cookie healthcheck: OK")
                     else:

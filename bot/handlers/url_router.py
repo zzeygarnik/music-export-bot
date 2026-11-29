@@ -34,8 +34,9 @@ _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r'open\.spotify\.com(?:/intl-[a-z]+)?/track/[A-Za-z0-9]+'), "spotify_track"),
     (re.compile(r'open\.spotify\.com(?:/intl-[a-z]+)?/playlist/[A-Za-z0-9]+'), "spotify_playlist"),
     (re.compile(r'open\.spotify\.com(?:/intl-[a-z]+)?/album/[A-Za-z0-9]+'), "spotify_album"),
-    # YouTube (video links → direct download)
+    # YouTube (video / playlist links → direct download)
     (re.compile(r'(?:https?://)?(?:www\.)?youtube\.com/watch[^\s]+'), "yt_video"),
+    (re.compile(r'(?:https?://)?(?:www\.|music\.)?youtube\.com/playlist[^\s]+'), "yt_playlist"),
     (re.compile(r'(?:https?://)?youtu\.be/[^\s]+'), "yt_video"),
     (re.compile(r'(?:https?://)?music\.youtube\.com/watch[^\s]+'), "yt_video"),
     # SoundCloud (track or playlist → direct download)
@@ -50,6 +51,7 @@ _TYPE_LABELS = {
     "spotify_album":   "🟢 Альбом в Spotify",
     "spotify_playlist":"🟢 Плейлист в Spotify",
     "yt_video":        "🎬 Видео на YouTube",
+    "yt_playlist":     "🎬 Плейлист на YouTube",
     "sc_url":          "🔊 Ссылка SoundCloud",
 }
 
@@ -106,7 +108,7 @@ def _action_keyboard(url_type: str) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(text="📥 Загрузить", callback_data="url_detect:load_ym")])
     elif url_type in ("spotify_album", "spotify_playlist"):
         rows.append([InlineKeyboardButton(text="📥 Загрузить", callback_data="url_detect:load_spotify")])
-    elif url_type in ("yt_video", "sc_url"):
+    elif url_type in ("yt_video", "yt_playlist", "sc_url"):
         rows.append([InlineKeyboardButton(text="📥 Скачать", callback_data="url_detect:download_url")])
     else:
         # YM/Spotify track — redirect to SC search
