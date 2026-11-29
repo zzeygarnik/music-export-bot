@@ -54,11 +54,17 @@ def _is_youtube_url(url: str) -> bool:
     return any(h in url for h in ("youtube.com", "youtu.be", "music.youtube.com"))
 
 
+def _is_soundcloud_url(url: str) -> bool:
+    return any(h in url for h in ("soundcloud.com", "on.soundcloud.com", "snd.sc"))
+
+
 def _url_proxy_opts(url: str = "") -> dict:
     """Return correct proxy opts based on URL platform: SC proxy for SC, YT proxy for YT."""
     if url and _is_youtube_url(url):
         return {"proxy": _yt_active_proxy} if _yt_active_proxy else {}
-    return _proxy_opts()
+    if not url or _is_soundcloud_url(url):
+        return _proxy_opts()
+    return {}
 
 
 def _is_geo_error(msg: str) -> bool:
@@ -156,7 +162,7 @@ def _search_sync(query: str, max_results: int = 5, platform: str = "sc") -> list
         "ignoreerrors": True,
         "logger": ban_logger,
         **(_proxy_opts() if platform == "sc" else ({"proxy": _yt_active_proxy} if _yt_active_proxy else {})),
-        **_cookie_opts(),
+        **(_cookie_opts() if platform == "sc" else {}),
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -209,8 +215,14 @@ def _yt_extract_with_cookie_fallback(
     import yt_dlp
 
     is_yt = _is_youtube_url(url)
-    cookie_opts = _yt_cookie_opts() if is_yt else _cookie_opts()
-    attempts = [{}, cookie_opts] if (is_yt and cookie_opts) else ([{}] if is_yt else [cookie_opts])
+    is_sc = _is_soundcloud_url(url)
+    cookie_opts = _yt_cookie_opts() if is_yt else (_cookie_opts() if is_sc else {})
+    if is_yt:
+        attempts = [{}, cookie_opts] if cookie_opts else [{}]
+    elif is_sc:
+        attempts = [cookie_opts] if cookie_opts else [{}]
+    else:
+        attempts = [{}]
 
     for idx, extra_opts in enumerate(attempts):
         try:

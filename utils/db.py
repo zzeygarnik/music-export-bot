@@ -73,8 +73,11 @@ async def _create_tables() -> None:
                 cached_at  TIMESTAMPTZ DEFAULT NOW()
             )
         """)
-        await conn.execute("ALTER TABLE track_cache ADD COLUMN IF NOT EXISTS artist TEXT DEFAULT ''")
-        await conn.execute("ALTER TABLE track_cache ADD COLUMN IF NOT EXISTS title  TEXT DEFAULT ''")
+        await conn.execute("ALTER TABLE track_cache ADD COLUMN IF NOT EXISTS artist     TEXT DEFAULT ''")
+        await conn.execute("ALTER TABLE track_cache ADD COLUMN IF NOT EXISTS title      TEXT DEFAULT ''")
+        await conn.execute("ALTER TABLE track_cache ADD COLUMN IF NOT EXISTS duration   INTEGER")
+        await conn.execute("ALTER TABLE track_cache ADD COLUMN IF NOT EXISTS provider   TEXT DEFAULT ''")
+        await conn.execute("ALTER TABLE track_cache ADD COLUMN IF NOT EXISTS source_url TEXT DEFAULT ''")
         await conn.execute("""
             CREATE INDEX IF NOT EXISTS track_cache_title_trgm_idx
             ON track_cache USING GIN (title gin_trgm_ops)
@@ -284,6 +287,22 @@ async def get_track_custom_cover(user_id: int, file_id: str) -> str | None:
         return None
 
 
+async def get_cached_entry(cache_key: str) -> dict | None:
+    """Return full track_cache row dict for cache_key, or None."""
+    try:
+        async with _pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT cache_key, file_id, source, artist, title, duration, "
+                "COALESCE(provider, '') AS provider, COALESCE(source_url, '') AS source_url "
+                "FROM track_cache WHERE cache_key = $1",
+                cache_key,
+            )
+            return dict(row) if row else None
+    except Exception as e:
+        log.warning("track_cache entry lookup failed: %s", e)
+        return None
+
+
 async def get_cached_file_id(cache_key: str) -> str | None:
     """Return Telegram file_id for a cached track, or None if not cached."""
     try:
@@ -296,22 +315,34 @@ async def get_cached_file_id(cache_key: str) -> str | None:
         return None
 
 
-async def save_cached_file_id(cache_key: str, file_id: str, source: str,
-                               artist: str = '', title: str = '') -> None:
-    """Insert or update a track's file_id in the cache."""
+async def save_cached_file_id(
+    cache_key: str,
+    file_id: str,
+    source: str,
+    artist: str = '',
+    title: str = '',
+    *,
+    duration: int | None = None,
+    provider: str = '',
+    source_url: str = '',
+) -> None:
+    """Insert or update a track's file_id and quality metadata in the cache."""
     try:
         async with _pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute("""
-                    INSERT INTO track_cache (cache_key, file_id, source, artist, title)
-                    VALUES ($1, $2, $3, $4, $5)
+                    INSERT INTO track_cache (cache_key, file_id, source, artist, title, duration, provider, source_url)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                     ON CONFLICT (cache_key) DO UPDATE SET
-                        file_id   = EXCLUDED.file_id,
-                        source    = EXCLUDED.source,
-                        artist    = EXCLUDED.artist,
-                        title     = EXCLUDED.title,
-                        cached_at = NOW()
-                """, cache_key, file_id, source, artist, title)
+                        file_id    = EXCLUDED.file_id,
+                        source     = EXCLUDED.source,
+                        artist     = EXCLUDED.artist,
+                        title      = EXCLUDED.title,
+                        duration   = COALESCE(EXCLUDED.duration, track_cache.duration),
+                        provider   = CASE WHEN EXCLUDED.provider <> '' THEN EXCLUDED.provider ELSE track_cache.provider END,
+                        source_url = CASE WHEN EXCLUDED.source_url <> '' THEN EXCLUDED.source_url ELSE track_cache.source_url END,
+                        cached_at  = NOW()
+                """, cache_key, file_id, source, artist, title, duration, provider, source_url)
     except Exception as e:
         log.warning("track_cache save failed: %s", e)
 
@@ -328,6 +359,22 @@ async def delete_cached_file_id(cache_key: str) -> None:
         log.warning("track_cache delete failed: %s", e)
 
 
+async def delete_cached_by_hash(key_hash: str) -> dict | None:
+    """Delete track_cache row matching MD5 prefix hash and return deleted metadata."""
+    try:
+        async with _pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "DELETE FROM track_cache WHERE LEFT(MD5(cache_key), 16) = $1 "
+                    "RETURNING cache_key, artist, title, source",
+                    key_hash,
+                )
+                return dict(row) if row else None
+    except Exception as e:
+        log.warning("track_cache delete_by_hash failed: %s", e)
+        return None
+
+
 async def search_cache_fuzzy(query: str, threshold: int = 75) -> list[dict]:
     """
     Fuzzy-search track_cache by title (and full artist+title).
@@ -338,7 +385,7 @@ async def search_cache_fuzzy(query: str, threshold: int = 75) -> list[dict]:
     try:
         async with _pool.acquire() as conn:
             rows = await conn.fetch("""
-                SELECT cache_key, file_id, artist, title
+                SELECT cache_key, file_id, artist, title, duration, COALESCE(provider, '') AS provider
                 FROM track_cache
                 WHERE (title <> '' AND (title % $1 OR (artist || ' ' || title) % $1))
                    OR title = ''
@@ -351,7 +398,7 @@ async def search_cache_fuzzy(query: str, threshold: int = 75) -> list[dict]:
     scored = []
     top_misses = []
     for r in rows:
-        cache_key, file_id, artist, title = r[0], r[1], r[2], r[3]
+        cache_key, file_id, artist, title, duration, provider = r[0], r[1], r[2], r[3], r[4], r[5]
         if title:
             t_low = title.lower()
             full = f"{artist} {title}".lower()
@@ -369,8 +416,14 @@ async def search_cache_fuzzy(query: str, threshold: int = 75) -> list[dict]:
                 fuzz.token_set_ratio(q, cache_key),
             )
         if score >= threshold:
-            scored.append((score, {"cache_key": cache_key, "file_id": file_id,
-                                   "artist": artist, "title": title}))
+            scored.append((score, {
+                "cache_key": cache_key,
+                "file_id": file_id,
+                "artist": artist,
+                "title": title,
+                "duration": duration,
+                "provider": provider,
+            }))
         elif score >= 50:
             top_misses.append((score, f"{artist} — {title}"))
 

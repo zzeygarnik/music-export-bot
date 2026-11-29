@@ -221,6 +221,12 @@ def _tracks_to_dicts(tracks) -> list[dict]:
         artists = ", ".join(a.name for a in t.artists) if t.artists else "Неизвестен"
         album = t.albums[0].title if t.albums else ""
         year = str(t.albums[0].year) if t.albums and t.albums[0].year else ""
-        result.append({"artist": artists, "title": t.title or "Без названия",
-                       "album": album, "year": year})
+        dur_ms = getattr(t, "duration_ms", None)
+        result.append({
+            "artist": artists,
+            "title": t.title or "Без названия",
+            "album": album,
+            "year": year,
+            "duration": int(dur_ms // 1000) if dur_ms else None,
+        })
     return result

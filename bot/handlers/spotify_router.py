@@ -57,9 +57,6 @@ def _auth_keyboard(auth_url: str) -> InlineKeyboardMarkup:
 
 @router.callback_query(ExportFlow.choosing_service, F.data == "service:spotify")
 async def on_spotify_entry(call: CallbackQuery, state: FSMContext) -> None:
-    if not _spotify_source():
-        await call.answer("Spotify не настроен на этом боте.", show_alert=True)
-        return
     await call.message.edit_text(_SPOTIFY_MENU_TEXT, parse_mode="HTML", reply_markup=spotify_menu_keyboard())
     await state.set_state(SpotifyFlow.menu)
 
@@ -177,10 +174,7 @@ async def load_spotify_url(
     username: str | None,
 ) -> bool:
     """Load a Spotify playlist/album URL into state. Edits status_msg with result. Returns True on success."""
-    source = _spotify_source()
-    if not source:
-        await status_msg.edit_text("❌ Spotify не настроен на этом боте.", reply_markup=spotify_cancel_keyboard())
-        return False
+    source = _spotify_source() or SpotifySource("", "")
     try:
         title, tracks = await source.get_playlist(url)
     except ValueError as e:

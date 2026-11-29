@@ -27,6 +27,7 @@ from bot.keyboards import (
     sc_batch_token_keyboard,
     yt_fallback_keyboard,
     cache_results_keyboard,
+    track_feedback_keyboard,
     tsel_panel_keyboard,
     tsel_results_keyboard,
     tsel_selected_keyboard,
@@ -38,8 +39,24 @@ from bot.keyboards import (
 from core.ym_source import YandexMusicSource
 from core import sc_downloader
 from core.sc_downloader import SCResult
+from core.resolver import (
+    TrackFetchResult,
+    default_resolver,
+    is_duration_compatible,
+    is_fuzzy_cache_match,
+    pick_best_candidate,
+    strip_artist_prefix,
+)
 from utils.event_log import log_event, update_batch_live
-from utils.db import get_cached_file_id, save_cached_file_id, delete_cached_file_id, search_cache_fuzzy, is_batch_allowed, save_object_key
+from utils.db import (
+    delete_cached_by_hash,
+    delete_cached_file_id,
+    get_cached_file_id,
+    is_batch_allowed,
+    save_cached_file_id,
+    save_object_key,
+    search_cache_fuzzy,
+)
 from utils import s3 as _s3
 from config import settings
 from rapidfuzz import fuzz
@@ -77,57 +94,9 @@ log = logging.getLogger(__name__)
 _BATCH_INNER_CONCURRENCY = 2
 
 
-@dataclasses.dataclass
-class _TrackFetchResult:
-    track: dict
-    artist: str
-    title: str
-    cache_key: str | None
-    # Download result — exactly one of the following is set:
-    path: str | None              # local file path (needs os.remove after send)
-    meta: dict                    # yt-dlp/sc metadata; empty for cache hits
-    cached_file_id: str | None    # Telegram file_id (from cache, no download needed)
-    cover_path: str | None = None # temp jpg path for Telegram thumbnail= param (needs os.remove)
-    # Error flags
-    not_found: bool = False
-    sc_errors: int = 0
-    yt_errors: int = 0
-
-
-def _strip_artist_prefix(artist: str, title: str) -> str:
-    """Strip redundant leading '<artist> - ' or '<artist> — ' from YouTube-style titles."""
-    if not artist or not title:
-        return title
-    low_t = title.lower()
-    low_a = artist.lower()
-    for sep in (" - ", " — ", " – "):
-        prefix = low_a + sep
-        if low_t.startswith(prefix):
-            return title[len(prefix):].strip()
-    return title
-
-
-def _is_fuzzy_cache_match(req_artist: str, req_title: str, hit: dict) -> bool:
-    """Strict guard for batch fuzzy-cache hits: both title and artist must match."""
-    hit_artist = (hit.get("artist") or "").strip()
-    hit_title = (hit.get("title") or "").strip()
-    if not req_title or not hit_title:
-        return False
-
-    r_title = _strip_artist_prefix(req_artist, req_title).lower()
-    h_title = _strip_artist_prefix(hit_artist, hit_title).lower()
-    if not r_title or not h_title or fuzz.ratio(r_title, h_title) < 75:
-        return False
-
-    if req_artist:
-        if not hit_artist:
-            return False
-        r_art = req_artist.lower()
-        h_art = hit_artist.lower()
-        if max(fuzz.ratio(r_art, h_art), fuzz.token_set_ratio(r_art, h_art)) < 75:
-            return False
-
-    return True
+_TrackFetchResult = TrackFetchResult
+_strip_artist_prefix = strip_artist_prefix
+_is_fuzzy_cache_match = is_fuzzy_cache_match
 
 
 async def _fetch_track(
@@ -137,120 +106,10 @@ async def _fetch_track(
     *,
     dl_sem: asyncio.Semaphore,
     skip_cache: bool = False,
-) -> _TrackFetchResult:
-    """Resolve one track: cache hit → instant return; otherwise acquire dl_sem and download."""
-    artist    = (track.get("artist") or "").strip()
-    title     = (track.get("title")  or "").strip()
-    clean_title = _strip_artist_prefix(artist, title)
-    cache_key = _make_cache_key(artist, clean_title) if (artist or clean_title) else None
-    raw_cache_key = _make_cache_key(artist, title) if (artist or title) else None
-    direct_url = track.get("url")
-
-    # ── Cache lookup (outside semaphore — cheap DB query) ─────────────────────
-    if (cache_key or raw_cache_key) and not skip_cache:
-        try:
-            fid = await get_cached_file_id(cache_key) if cache_key else None
-            matched_key = cache_key
-            if not fid and raw_cache_key and raw_cache_key != cache_key:
-                fid = await get_cached_file_id(raw_cache_key)
-                matched_key = raw_cache_key
-            if fid:
-                return _TrackFetchResult(
-                    track=track, artist=artist, title=title, cache_key=matched_key,
-                    path=None, meta={}, cached_file_id=fid,
-                )
-        except Exception:
-            pass
-
-    # ── Fuzzy cache fallback (only when searching by metadata, never for direct URLs) ──
-    if cache_key and not skip_cache and not direct_url and (artist or title):
-        try:
-            fuzzy_hits = await search_cache_fuzzy(f"{artist} {clean_title}", threshold=82)
-            for hit in fuzzy_hits:
-                if _is_fuzzy_cache_match(artist, title, hit):
-                    return _TrackFetchResult(
-                        track=track, artist=artist, title=title, cache_key=cache_key,
-                        path=None, meta={}, cached_file_id=hit["file_id"],
-                    )
-        except Exception:
-            pass
-
-    # ── Download (inside semaphore — limits real concurrency) ─────────────────
-    async with dl_sem:
-        sc_errors = 0
-        yt_errors = 0
-
-        if direct_url:
-            if sc_downloader._is_youtube_url(direct_url):
-                try:
-                    path, meta = await download_yt_with_proxy_rotation(direct_url, user_id, bot)
-                    cover_path = meta.pop("cover_path", "") or None
-                    return _TrackFetchResult(
-                        track=track, artist=artist, title=title, cache_key=cache_key,
-                        path=path, meta=meta, cached_file_id=None, cover_path=cover_path,
-                    )
-                except Exception as e:
-                    log.warning("YT batch direct download failed '%s — %s': %s", artist, title, e)
-                    return _TrackFetchResult(
-                        track=track, artist=artist, title=title, cache_key=cache_key,
-                        path=None, meta={}, cached_file_id=None, not_found=True, yt_errors=1,
-                    )
-            else:
-                try:
-                    path, meta = await download_with_proxy_rotation(direct_url, user_id, bot)
-                    cover_path = meta.pop("cover_path", "") or None
-                    return _TrackFetchResult(
-                        track=track, artist=artist, title=title, cache_key=cache_key,
-                        path=path, meta=meta, cached_file_id=None, cover_path=cover_path,
-                    )
-                except Exception as e:
-                    log.warning("SC batch URL download failed '%s — %s': %s", artist, title, e)
-                    return _TrackFetchResult(
-                        track=track, artist=artist, title=title, cache_key=cache_key,
-                        path=None, meta={}, cached_file_id=None, not_found=True,
-                    )
-
-        # No direct URL → SC search + download, with YT fallback
-        sc_ok = False
-        path: str | None = None
-        meta: dict = {}
-        query = f"{artist} {title}"
-
-        try:
-            sc_results = await search_with_proxy_rotation(query, max_results=1, bot=bot)
-            if sc_results:
-                try:
-                    path, meta = await download_with_proxy_rotation(sc_results[0].url, user_id, bot)
-                    sc_ok = True
-                except Exception as e:
-                    log.warning("SC batch download failed '%s': %s", query, e)
-                    sc_errors += 1
-        except Exception as e:
-            log.warning("SC batch search failed '%s': %s", query, e)
-            sc_errors += 1
-
-        if not sc_ok:
-            try:
-                yt_results = await sc_downloader.search_youtube(query, max_results=1)
-                if not yt_results:
-                    return _TrackFetchResult(
-                        track=track, artist=artist, title=title, cache_key=cache_key,
-                        path=None, meta={}, cached_file_id=None, not_found=True, sc_errors=sc_errors,
-                    )
-                path, meta = await sc_downloader.download(yt_results[0].url, user_id)
-            except Exception as e:
-                log.warning("YT batch fallback failed '%s': %s", query, e)
-                return _TrackFetchResult(
-                    track=track, artist=artist, title=title, cache_key=cache_key,
-                    path=None, meta={}, cached_file_id=None, not_found=True, sc_errors=sc_errors,
-                )
-
-        cover_path = meta.pop("cover_path", "") or None
-        return _TrackFetchResult(
-            track=track, artist=artist, title=title, cache_key=cache_key,
-            path=path, meta=meta, cached_file_id=None, cover_path=cover_path,
-            sc_errors=sc_errors, yt_errors=yt_errors,
-        )
+) -> TrackFetchResult:
+    return await default_resolver.resolve_for_batch(
+        track, user_id, bot, dl_sem=dl_sem, skip_cache=skip_cache
+    )
 
 
 # ── Queue helpers ─────────────────────────────────────────────────────────────
@@ -620,15 +479,8 @@ async def on_sc_search_query(message: Message, state: FSMContext) -> None:
         )
         return
 
-    best_idx, best_score = 0, 0
-    for i, r in enumerate(results):
-        score = fuzz.token_sort_ratio(query.lower(), f"{r.artist} {r.title}".lower())
-        if score > best_score:
-            best_score = score
-            best_idx = i
-
-    if best_score >= 80:
-        best = results[best_idx]
+    best = pick_best_candidate(query, results, provider="sc", min_score=80.0)
+    if best is not None:
         pre_cached = await get_cached_file_id(_make_cache_key(best.artist, best.title))
         await status_msg.edit_text(
             f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{best.artist} — {best.title}</b>…",
@@ -714,10 +566,8 @@ async def on_yt_search_query(message: Message, state: FSMContext) -> None:
         await status_msg.edit_text("😔 Ничего не найдено. Попробуй другой запрос.", reply_markup=sc_cancel_keyboard())
         return
 
-    best = results[0]
-    best_score = fuzz.token_sort_ratio(query.lower(), f"{best.artist} {best.title}".lower())
-
-    if best_score >= 80:
+    best = pick_best_candidate(query, results, provider="yt", min_score=80.0)
+    if best is not None:
         pre_cached = await get_cached_file_id(_make_cache_key(best.artist, best.title))
         await status_msg.edit_text(
             f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{best.artist} — {best.title}</b>…",
@@ -782,10 +632,12 @@ async def on_cache_pick(call: CallbackQuery, state: FSMContext) -> None:
         parse_mode="HTML",
     )
     try:
+        hit_key = hit.get("cache_key", "")
         sent_msg = await call.message.answer_audio(
             audio=hit["file_id"],
             title=hit["title"],
             performer=hit["artist"],
+            reply_markup=track_feedback_keyboard(hit_key) if hit_key else None,
         )
         asyncio.create_task(log_track_sent(user_id, hit["file_id"], hit["artist"], hit["title"], "sc",
             sent_msg.audio.duration if sent_msg and sent_msg.audio else None,
@@ -836,13 +688,8 @@ async def _run_search_after_cache(
         if not results:
             await status_msg.edit_text("😔 Ничего не найдено.", reply_markup=sc_cancel_keyboard())
             return
-        best_idx, best_score = 0, 0
-        for i, r in enumerate(results):
-            score = fuzz.token_sort_ratio(query.lower(), f"{r.artist} {r.title}".lower())
-            if score > best_score:
-                best_score, best_idx = score, i
-        if best_score >= 80:
-            best = results[best_idx]
+        best = pick_best_candidate(query, results, provider="sc", min_score=80.0)
+        if best is not None:
             pre_cached = await get_cached_file_id(_make_cache_key(best.artist, best.title))
             await status_msg.edit_text(
                 f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{best.artist} — {best.title}</b>…",
@@ -870,9 +717,8 @@ async def _run_search_after_cache(
         if not results:
             await status_msg.edit_text("😔 Ничего не найдено.", reply_markup=sc_cancel_keyboard())
             return
-        best = results[0]
-        best_score = fuzz.token_sort_ratio(query.lower(), f"{best.artist} {best.title}".lower())
-        if best_score >= 80:
+        best = pick_best_candidate(query, results, provider="yt", min_score=80.0)
+        if best is not None:
             pre_cached = await get_cached_file_id(_make_cache_key(best.artist, best.title))
             await status_msg.edit_text(
                 f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{best.artist} — {best.title}</b>…",
@@ -1052,10 +898,8 @@ async def on_sc_yt_fallback(call: CallbackQuery, state: FSMContext) -> None:
         await status_msg.edit_text("😔 Ничего не найдено на YouTube.", reply_markup=sc_cancel_keyboard())
         return
 
-    best = results[0]
-    best_score = fuzz.token_sort_ratio(query.lower(), f"{best.artist} {best.title}".lower())
-
-    if best_score >= 80:
+    best = pick_best_candidate(query, results, provider="yt", min_score=80.0)
+    if best is not None:
         pre_cached = await get_cached_file_id(_make_cache_key(best.artist, best.title))
         await status_msg.edit_text(
             f"{'⚡ Нашёл в базе' if pre_cached else '⏳ Скачиваю'}: <b>{best.artist} — {best.title}</b>…",
@@ -1845,6 +1689,7 @@ async def _sc_download_and_send(
                 audio=cached_file_id,
                 title=result.title,
                 performer=result.artist,
+                reply_markup=track_feedback_keyboard(cache_key) if cache_key else None,
             )
             asyncio.create_task(log_track_sent(user_id, cached_file_id, result.artist, result.title, source,
                 (sent_msg.audio.duration if sent_msg and sent_msg.audio else None) or result.duration,
@@ -1925,16 +1770,26 @@ async def _sc_download_and_send(
         pass
 
     try:
+        actual_dur = meta.get("duration") or result.duration or None
         sent_msg = await msg.answer_audio(
             audio=FSInputFile(path, filename=f"{result.artist} - {result.title}.mp3"),
             title=meta.get("title") or result.title,
             performer=meta.get("artist") or result.artist,
-            duration=meta.get("duration") or result.duration or None,
+            duration=actual_dur,
             thumbnail=FSInputFile(cover_path) if cover_path else None,
+            reply_markup=track_feedback_keyboard(cache_key) if cache_key else None,
         )
-        if sent_msg and sent_msg.audio and cache_key:
-            await save_cached_file_id(cache_key, sent_msg.audio.file_id, "manual",
-                                artist=result.artist, title=result.title)
+        if sent_msg and sent_msg.audio and cache_key and is_duration_compatible(None, actual_dur, provider=source):
+            await save_cached_file_id(
+                cache_key,
+                sent_msg.audio.file_id,
+                "manual",
+                artist=result.artist,
+                title=result.title,
+                duration=actual_dur,
+                provider=source,
+                source_url=result.url,
+            )
         if _s3_key and sent_msg and sent_msg.audio:
             asyncio.create_task(save_object_key(sent_msg.audio.file_id, _s3_key))
         if sent_msg and sent_msg.audio:
@@ -2138,6 +1993,7 @@ async def _run_batch_download(
                             audio=r.cached_file_id,
                             title=r.title,
                             performer=r.artist,
+                            reply_markup=track_feedback_keyboard(r.cache_key) if r.cache_key else None,
                         )
                         asyncio.create_task(log_track_sent(user_id, r.cached_file_id, r.artist, r.title, "sc",
                             sent_msg.audio.duration if sent_msg and sent_msg.audio else r.duration,
@@ -2181,19 +2037,29 @@ async def _run_batch_download(
                         log.warning("S3 batch upload failed: %s", _s3_be)
                 sent = False
                 try:
+                    actual_dur = r.meta.get("duration") or r.duration or None
                     sent_msg = await progress_msg.answer_audio(
                         audio=FSInputFile(r.path, filename=f"{r.artist} - {r.title}.mp3"),
                         title=r.meta.get("title") or r.title,
                         performer=r.meta.get("artist") or r.artist,
-                        duration=r.meta.get("duration") or r.duration or None,
+                        duration=actual_dur,
                         thumbnail=FSInputFile(r.cover_path) if r.cover_path else None,
+                        reply_markup=track_feedback_keyboard(r.cache_key) if r.cache_key else None,
                     )
                     sent = True
                     downloaded_count += 1
-                    if sent_msg and sent_msg.audio and r.cache_key:
+                    if sent_msg and sent_msg.audio and r.cache_key and is_duration_compatible(
+                        r.track.get("duration"), actual_dur, provider=r.provider
+                    ):
                         await save_cached_file_id(
-                            r.cache_key, sent_msg.audio.file_id, "batch",
-                            artist=r.artist, title=r.title,
+                            r.cache_key,
+                            sent_msg.audio.file_id,
+                            "batch",
+                            artist=r.artist,
+                            title=r.title,
+                            duration=actual_dur,
+                            provider=r.provider,
+                            source_url=r.source_url,
                         )
                     if sent_msg and sent_msg.audio:
                         asyncio.create_task(log_track_sent(user_id, sent_msg.audio.file_id, r.artist, r.title, "sc",
@@ -2311,3 +2177,53 @@ async def _run_batch_download(
             next_msg = await progress_msg.answer(_SC_MENU_TEXT, parse_mode="HTML", reply_markup=sc_menu_keyboard())
             set_active_msg(progress_msg.chat.id, next_msg.message_id)
             await state.set_state(SCSearchFlow.sc_menu)
+
+
+@router.callback_query(F.data.startswith("bt:"))
+async def on_bad_track(call: CallbackQuery, state: FSMContext) -> None:
+    """Delete reported wrong track from track_cache and offer Top-5 YouTube alternatives."""
+    key_hash = call.data.split(":", 1)[1]
+    deleted = await delete_cached_by_hash(key_hash)
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    if not deleted:
+        audio = getattr(call.message, "audio", None)
+        artist = (getattr(audio, "performer", "") or "").strip()
+        title = (getattr(audio, "title", "") or "").strip()
+        if not artist and not title:
+            await call.answer("Этот трек уже удалён из кэша.", show_alert=True)
+            return
+    else:
+        artist = (deleted.get("artist") or "").strip()
+        title = (deleted.get("title") or "").strip()
+
+    query = f"{artist} {title}".strip() or deleted["cache_key"].replace("::", " ")
+    await call.answer("🗑 Удалил из кэша")
+    status_msg = await call.message.answer(
+        f"🗑 Удалил неверный кэш для <b>{artist} — {title}</b>.\n🔍 Ищу другие варианты на YouTube…",
+        parse_mode="HTML",
+    )
+    try:
+        results = await sc_downloader.search_youtube(query, max_results=5)
+    except Exception as e:
+        log.warning("bad_track YT search failed query=%r: %s", query, e)
+        await status_msg.edit_text("❌ Не удалось найти альтернативы.", reply_markup=sc_cancel_keyboard())
+        return
+
+    if not results:
+        await status_msg.edit_text("😔 Другие варианты не найдены.", reply_markup=sc_cancel_keyboard())
+        return
+
+    await state.update_data(yt_search_results=[
+        {"url": r.url, "title": r.title, "artist": r.artist, "duration": r.duration}
+        for r in results
+    ])
+    await status_msg.edit_text(
+        f"🎯 Выбери правильный вариант для <b>{artist} — {title}</b>:",
+        parse_mode="HTML",
+        reply_markup=sc_results_keyboard(results),
+    )
+    await state.set_state(SCSearchFlow.yt_search_results)

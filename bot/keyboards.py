@@ -193,6 +193,15 @@ def cache_results_keyboard(results: list[dict], fallback_source: str) -> InlineK
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+def track_feedback_keyboard(cache_key: str) -> InlineKeyboardMarkup:
+    """Inline feedback button under delivered audio to purge bad cache hits."""
+    import hashlib
+    key_hash = hashlib.md5(cache_key.encode()).hexdigest()[:16]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👎 Не тот трек", callback_data=f"bt:{key_hash}")]
+    ])
+
+
 def sc_cancel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Назад", callback_data="sc:cancel")]
