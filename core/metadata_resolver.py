@@ -27,7 +27,7 @@ _RE_DEEZER_SHORT = re.compile(r"deezer\.page\.link/[^\s]+")
 _RE_APPLE_TRACK_PARAM = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?(?:album|song)/[^?\s]+/[0-9]+.*[?&]i=(\d+)")
 _RE_APPLE_SONG = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?song/[^/\s]+/(\d+)")
 _RE_APPLE_ALBUM = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?album/[^/\s]+/(\d+)")
-_RE_YM_TRACK = re.compile(r"music\.yandex\.(?:ru|com)/album/(\d+)/track/(\d+)")
+_RE_YM_TRACK = re.compile(r"music\.yandex\.(?:ru|com)(?:/album/(\d+))?/track/(\d+)")
 
 _VARIANT_KEYWORDS = (
     "slowed", "reverb", "nightcore", "8d", "sped up", "karaoke",
@@ -156,23 +156,83 @@ def _apple_album_sync(album_id: str, country: str = "us") -> tuple[str, list[dic
 
 # ── Yandex Music single track ─────────────────────────────────────────────────
 
-def _ym_track_sync(album_id: str, track_id: str, token: str = "") -> dict:
-    from yandex_music import Client
+def _extract_meta_content(body: str, key: str) -> str:
+    import html as _html
+    m = re.search(
+        rf'<meta[^>]+(?:property|name)=["\']{re.escape(key)}["\'][^>]+content=["\']([^"\']+)["\']',
+        body,
+    )
+    if not m:
+        m = re.search(
+            rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(key)}["\']',
+            body,
+        )
+    return _html.unescape(m.group(1)).strip() if m else ""
 
-    client = Client(token).init() if token else Client().init()
-    fetched = client.tracks([f"{track_id}:{album_id}"])
-    if not fetched:
-        fetched = client.tracks([track_id])
-    if not fetched or fetched[0] is None:
-        raise ValueError("Трек Яндекс Музыки не найден.")
-    t = fetched[0]
-    artist = ", ".join(a.name for a in t.artists) if t.artists else ""
-    dur_ms = getattr(t, "duration_ms", None)
-    return {
-        "artist": artist,
-        "title": t.title or "",
-        "duration": int(dur_ms // 1000) if dur_ms else None,
-    }
+
+def _ym_track_ssr_sync(album_id: str, track_id: str) -> dict:
+    """Fetch public Yandex Music track metadata + 1000x1000 cover via TelegramBot SSR OpenGraph."""
+    path = f"/album/{album_id}/track/{track_id}" if album_id else f"/track/{track_id}"
+    headers = {"User-Agent": "TelegramBot (like TwitterBot)", "Accept-Language": "ru-RU,ru;q=0.9"}
+
+    last_err: Exception | None = None
+    for domain in ("music.yandex.com", "music.yandex.ru"):
+        try:
+            req = urllib.request.Request(f"https://{domain}{path}", headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")
+            title = _extract_meta_content(body, "og:title")
+            og_desc = _extract_meta_content(body, "og:description")
+            if not title or "Яндекс Музыка" in title or "•" not in og_desc:
+                continue
+            artist = og_desc.split("•", 1)[0].strip()
+            cover_url = _extract_meta_content(body, "og:image")
+            duration: int | None = None
+            m_dur_ms = re.search(r'durationMs["\']?\s*:\s*(\d+)', body)
+            if m_dur_ms:
+                duration = int(int(m_dur_ms.group(1)) // 1000)
+            else:
+                meta_desc = _extract_meta_content(body, "description")
+                m_mmss = re.search(r"(\d{1,2}):(\d{2})", meta_desc)
+                if m_mmss:
+                    duration = int(m_mmss.group(1)) * 60 + int(m_mmss.group(2))
+            return {
+                "artist": artist,
+                "title": title,
+                "duration": duration,
+                "cover_url": cover_url,
+            }
+        except Exception as e:
+            last_err = e
+
+    raise ValueError(f"Не удалось получить метаданные трека Яндекс Музыки: {last_err or 'empty'}")
+
+
+def _ym_track_sync(album_id: str, track_id: str, token: str = "") -> dict:
+    if token:
+        try:
+            from yandex_music import Client
+
+            client = Client(token).init()
+            ref = f"{track_id}:{album_id}" if album_id else track_id
+            fetched = client.tracks([ref]) or client.tracks([track_id])
+            if fetched and fetched[0] is not None:
+                t = fetched[0]
+                artist = ", ".join(a.name for a in t.artists) if t.artists else ""
+                dur_ms = getattr(t, "duration_ms", None)
+                cover_uri = getattr(t, "cover_uri", None) or (
+                    getattr(t.albums[0], "cover_uri", None) if t.albums else None
+                )
+                return {
+                    "artist": artist,
+                    "title": t.title or "",
+                    "duration": int(dur_ms // 1000) if dur_ms else None,
+                    "cover_url": f"https://{cover_uri.replace('%%', '600x600')}" if cover_uri else "",
+                }
+        except Exception as e:
+            log.warning("YM API track fetch failed (%s), falling back to SSR OpenGraph", e)
+
+    return _ym_track_ssr_sync(album_id, track_id)
 
 
 # ── Public async entry points ─────────────────────────────────────────────────
@@ -204,7 +264,7 @@ async def resolve_track_url(url: str, *, ym_token: str = "") -> dict:
     m_ym = _RE_YM_TRACK.search(norm)
     if m_ym:
         token = settings.YM_BOT_TOKEN or ym_token
-        return await asyncio.to_thread(_ym_track_sync, m_ym.group(1), m_ym.group(2), token)
+        return await asyncio.to_thread(_ym_track_sync, m_ym.group(1) or "", m_ym.group(2), token)
 
     raise ValueError("Неподдерживаемая ссылка на трек.")
 

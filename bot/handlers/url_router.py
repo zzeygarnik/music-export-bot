@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 
 _PATTERNS: list[tuple[re.Pattern, str]] = [
     # YM (specific before general)
-    (re.compile(r'music\.yandex\.(ru|com)/album/\d+/track/\d+'), "ym_track"),
+    (re.compile(r'music\.yandex\.(ru|com)(?:/album/\d+)?/track/\d+'), "ym_track"),
     (re.compile(r'music\.yandex\.(ru|com)/users/[^/\s]+/playlists/\d+'), "ym_playlist"),
     (re.compile(r'music\.yandex\.(ru|com)/playlists/[^\s]+'), "ym_playlist"),
     (re.compile(r'music\.yandex\.(ru|com)/album/\d+'), "ym_album"),
