@@ -39,13 +39,16 @@ def _collect_tracks(items: list) -> list[dict]:
         if item_type != "track":
             skipped_types.append(item_type)
             continue
-        artist = ", ".join(a["name"] for a in t.get("artists", []))
+        artist = ", ".join(a.get("name", "") for a in (t.get("artists") or []) if isinstance(a, dict) and a.get("name"))
+        title = (t.get("name") or "").strip()
+        if not title:
+            continue
         dur_ms = t.get("duration_ms")
         images = (t.get("album") or {}).get("images") or []
         cover_url = images[0].get("url", "") if images else ""
         tracks.append({
             "artist": artist,
-            "title": t["name"],
+            "title": title,
             "duration": int(dur_ms // 1000) if dur_ms else None,
             "cover_url": cover_url,
         })
@@ -64,7 +67,7 @@ def fetch_spotify_embed_sync(item_type: str, item_id: str) -> tuple[str, list[di
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=10) as resp:
         html = resp.read().decode("utf-8", errors="ignore")
-    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html)
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL)
     if not m:
         raise ValueError("Spotify embed data not found")
     data = json.loads(m.group(1))
@@ -102,6 +105,7 @@ def fetch_spotify_embed_sync(item_type: str, item_id: str) -> tuple[str, list[di
                 "artist": t_artist,
                 "title": t_title,
                 "duration": int(dur_ms // 1000) if dur_ms else None,
+                "cover_url": embed_cover if item_type == "album" else "",
             })
     return title, tracks
 
@@ -158,13 +162,18 @@ class SpotifySource:
         log.info("Spotify liked tracks total: %d", len(tracks))
         return tracks
 
-    def _fetch_album_sync(self, album_id: str) -> tuple[str, list[dict]]:
+    def _client_credentials_sp(self):
         import spotipy
+        from spotipy.cache_handler import MemoryCacheHandler
         from spotipy.oauth2 import SpotifyClientCredentials
-        sp = spotipy.Spotify(auth_manager=SpotifyClientCredentials(
+        return spotipy.Spotify(auth_manager=SpotifyClientCredentials(
             client_id=self.client_id,
             client_secret=self.client_secret,
+            cache_handler=MemoryCacheHandler(),
         ))
+
+    def _fetch_album_sync(self, album_id: str) -> tuple[str, list[dict]]:
+        sp = self._client_credentials_sp()
         album = sp.album(album_id)
         title = album.get("name", "Spotify Album")
         album_imgs = album.get("images") or []
@@ -175,11 +184,14 @@ class SpotifySource:
             for item in (results.get("items") or []):
                 if not item:
                     continue
-                artist = ", ".join(a["name"] for a in item.get("artists", []))
+                artist = ", ".join(a.get("name", "") for a in (item.get("artists") or []) if isinstance(a, dict) and a.get("name"))
+                t_name = (item.get("name") or "").strip()
+                if not t_name:
+                    continue
                 dur_ms = item.get("duration_ms")
                 tracks.append({
                     "artist": artist,
-                    "title": item["name"],
+                    "title": t_name,
                     "duration": int(dur_ms // 1000) if dur_ms else None,
                     "cover_url": album_cover,
                 })
@@ -187,12 +199,7 @@ class SpotifySource:
         return title, tracks
 
     def _fetch_playlist_sync(self, playlist_id: str) -> tuple[str, list[dict]]:
-        import spotipy
-        from spotipy.oauth2 import SpotifyClientCredentials
-        sp = spotipy.Spotify(auth_manager=SpotifyClientCredentials(
-            client_id=self.client_id,
-            client_secret=self.client_secret,
-        ))
+        sp = self._client_credentials_sp()
         pl = sp.playlist(playlist_id, fields="name")
         title = pl.get("name", "Spotify Playlist")
         tracks = []
@@ -214,14 +221,9 @@ class SpotifySource:
         return await asyncio.to_thread(self._fetch_liked_tracks_sync, access_token)
 
     def _fetch_track_sync(self, track_id: str) -> dict:
-        import spotipy
-        from spotipy.oauth2 import SpotifyClientCredentials
-        sp = spotipy.Spotify(auth_manager=SpotifyClientCredentials(
-            client_id=self.client_id,
-            client_secret=self.client_secret,
-        ))
+        sp = self._client_credentials_sp()
         t = sp.track(track_id)
-        artist = ", ".join(a["name"] for a in t.get("artists", []))
+        artist = ", ".join(a.get("name", "") for a in (t.get("artists") or []) if isinstance(a, dict) and a.get("name"))
         dur_ms = t.get("duration_ms")
         imgs = (t.get("album") or {}).get("images") or []
         return {

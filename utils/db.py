@@ -13,7 +13,7 @@ _pool: asyncpg.Pool | None = None
 
 async def init_pool(dsn: str) -> None:
     global _pool
-    _pool = await asyncpg.create_pool(dsn, min_size=1, max_size=5)
+    _pool = await asyncpg.create_pool(dsn, min_size=1, max_size=12, command_timeout=15)
     await _create_tables()
     log.info("PostgreSQL pool initialized (asyncpg)")
 
@@ -60,6 +60,7 @@ async def _create_tables() -> None:
         await conn.execute("CREATE INDEX IF NOT EXISTS events_ts_idx     ON events (ts)")
         await conn.execute("CREATE INDEX IF NOT EXISTS events_action_idx ON events (action)")
         await conn.execute("CREATE INDEX IF NOT EXISTS events_user_idx   ON events (user_hash)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS events_username_idx ON events (username)")
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS batch_live (
                 user_hash     VARCHAR(8)  PRIMARY KEY,
@@ -92,6 +93,18 @@ async def _create_tables() -> None:
             ON track_cache USING GIN (title gin_trgm_ops)
         """)
         await conn.execute("""
+            CREATE INDEX IF NOT EXISTS track_cache_artist_title_trgm_idx
+            ON track_cache USING GIN ((artist || ' ' || title) gin_trgm_ops)
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS track_cache_cached_at_idx
+            ON track_cache (cached_at DESC)
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS track_cache_key_md5_idx
+            ON track_cache (LEFT(MD5(cache_key), 16))
+        """)
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS batch_access_requests (
                 id            SERIAL PRIMARY KEY,
                 user_id       BIGINT NOT NULL,
@@ -101,6 +114,10 @@ async def _create_tables() -> None:
                 admin_msg_id  BIGINT,
                 admin_chat_id BIGINT
             )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS batch_access_requests_user_status_idx
+            ON batch_access_requests (user_id, status)
         """)
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS contact_messages (
@@ -367,20 +384,19 @@ async def save_cached_file_id(
     """Insert or update a track's file_id and quality metadata in the cache."""
     try:
         async with _pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("""
-                    INSERT INTO track_cache (cache_key, file_id, source, artist, title, duration, provider, source_url)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                    ON CONFLICT (cache_key) DO UPDATE SET
-                        file_id    = EXCLUDED.file_id,
-                        source     = EXCLUDED.source,
-                        artist     = EXCLUDED.artist,
-                        title      = EXCLUDED.title,
-                        duration   = COALESCE(EXCLUDED.duration, track_cache.duration),
-                        provider   = CASE WHEN EXCLUDED.provider <> '' THEN EXCLUDED.provider ELSE track_cache.provider END,
-                        source_url = CASE WHEN EXCLUDED.source_url <> '' THEN EXCLUDED.source_url ELSE track_cache.source_url END,
-                        cached_at  = NOW()
-                """, cache_key, file_id, source, artist, title, duration, provider, source_url)
+            await conn.execute("""
+                INSERT INTO track_cache (cache_key, file_id, source, artist, title, duration, provider, source_url)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (cache_key) DO UPDATE SET
+                    file_id    = EXCLUDED.file_id,
+                    source     = EXCLUDED.source,
+                    artist     = EXCLUDED.artist,
+                    title      = EXCLUDED.title,
+                    duration   = EXCLUDED.duration,
+                    provider   = EXCLUDED.provider,
+                    source_url = EXCLUDED.source_url,
+                    cached_at  = NOW()
+            """, cache_key, file_id, source, artist, title, duration, provider, source_url)
     except Exception as e:
         log.warning("track_cache save failed: %s", e)
 
@@ -389,10 +405,9 @@ async def delete_cached_file_id(cache_key: str) -> None:
     """Remove a stale/expired file_id from the cache."""
     try:
         async with _pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    "DELETE FROM track_cache WHERE cache_key = $1", cache_key
-                )
+            await conn.execute(
+                "DELETE FROM track_cache WHERE cache_key = $1", cache_key
+            )
     except Exception as e:
         log.warning("track_cache delete failed: %s", e)
 
@@ -401,14 +416,13 @@ async def delete_cached_by_hash(key_hash: str, file_id: str | None = None) -> di
     """Delete the reported cached recording without evicting a newer replacement."""
     try:
         async with _pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    "DELETE FROM track_cache WHERE LEFT(MD5(cache_key), 16) = $1 "
-                    "AND ($2::text IS NULL OR file_id = $2) "
-                    "RETURNING cache_key, artist, title, source, provider, source_url, duration",
-                    key_hash, file_id,
-                )
-                return dict(row) if row else None
+            row = await conn.fetchrow(
+                "DELETE FROM track_cache WHERE LEFT(MD5(cache_key), 16) = $1 "
+                "AND ($2::text IS NULL OR file_id = $2) "
+                "RETURNING cache_key, artist, title, source, provider, source_url, duration",
+                key_hash, file_id,
+            )
+            return dict(row) if row else None
     except Exception as e:
         log.warning("track_cache delete_by_hash failed: %s", e)
         return None
@@ -416,19 +430,22 @@ async def delete_cached_by_hash(key_hash: str, file_id: str | None = None) -> di
 
 async def search_cache_fuzzy(query: str, threshold: int = 75) -> list[dict]:
     """
-    Fuzzy-search track_cache by title (and full artist+title).
-    Uses pg_trgm to pre-filter candidates on PG side, then re-scores with rapidfuzz.
-    Returns up to 5 best matches above threshold, sorted by score desc.
+    Fuzzy-search track_cache by title and full artist+title.
+    Uses pg_trgm GIN indexes to pre-filter and rank top-50 candidates on PG side,
+    then re-scores with rapidfuzz. Returns up to 5 best matches above threshold.
     """
     q = query.lower().strip()
+    if not q:
+        return []
     try:
         async with _pool.acquire() as conn:
             rows = await conn.fetch("""
                 SELECT cache_key, file_id, artist, title, duration, COALESCE(provider, '') AS provider
                 FROM track_cache
-                WHERE (title <> '' AND (title % $1 OR (artist || ' ' || title) % $1))
-                   OR title = ''
-                LIMIT 100
+                WHERE title <> ''
+                  AND (title % $1 OR (artist || ' ' || title) % $1)
+                ORDER BY GREATEST(similarity(artist || ' ' || title, $1), similarity(title, $1)) DESC
+                LIMIT 50
             """, q)
     except Exception as e:
         log.warning("track_cache fuzzy search failed: %s", e)
@@ -496,14 +513,13 @@ async def is_banned(user_id: int) -> bool:
 async def ban_user(user_id: int, username: str | None, reason: str | None = None) -> None:
     try:
         async with _pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("""
-                    INSERT INTO banned_users (user_id, username, reason)
-                    VALUES ($1, $2, $3)
-                    ON CONFLICT (user_id) DO UPDATE SET
-                        username = EXCLUDED.username,
-                        reason   = EXCLUDED.reason
-                """, user_id, username, reason)
+            await conn.execute("""
+                INSERT INTO banned_users (user_id, username, reason)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    username = EXCLUDED.username,
+                    reason   = EXCLUDED.reason
+            """, user_id, username, reason)
     except Exception as e:
         log.warning("ban_user failed: %s", e)
 
@@ -511,8 +527,7 @@ async def ban_user(user_id: int, username: str | None, reason: str | None = None
 async def unban_user(user_id: int) -> None:
     try:
         async with _pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("DELETE FROM banned_users WHERE user_id = $1", user_id)
+            await conn.execute("DELETE FROM banned_users WHERE user_id = $1", user_id)
     except Exception as e:
         log.warning("unban_user failed: %s", e)
 
@@ -811,7 +826,7 @@ async def get_user_stats(user_id: int) -> dict:
         async with _pool.acquire() as conn:
             row = await conn.fetchrow("""
                 SELECT
-                    COALESCE(SUM(CASE WHEN action IN ('sc_search','yt_search') AND result='success'
+                    COALESCE(SUM(CASE WHEN action IN ('sc_search','yt_search','ytm_search') AND result='success'
                                      THEN COALESCE(track_count,1) ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN action='sc_batch' AND result IN ('success','stopped')
                                      THEN COALESCE(track_count,0) ELSE 0 END), 0),
@@ -830,7 +845,7 @@ async def get_user_stats(user_id: int) -> dict:
 
             week_row = await conn.fetchrow("""
                 SELECT
-                    COALESCE(SUM(CASE WHEN action IN ('sc_search','yt_search') AND result='success'
+                    COALESCE(SUM(CASE WHEN action IN ('sc_search','yt_search','ytm_search') AND result='success'
                                      THEN COALESCE(track_count,1) ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN action='sc_batch' AND result IN ('success','stopped')
                                      THEN COALESCE(track_count,0) ELSE 0 END), 0),
@@ -892,9 +907,9 @@ async def get_dashboard_stats() -> dict:
                                      THEN COALESCE(track_count,1) ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN action IN ('sc_search','sc_batch') AND result IN ('success','stopped')
                                      THEN COALESCE(track_count,1) ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN action='yt_search' AND result IN ('success','stopped')
+                    COALESCE(SUM(CASE WHEN action IN ('yt_search','ytm_search') AND result IN ('success','stopped')
                                      THEN COALESCE(track_count,1) ELSE 0 END), 0)
-                FROM events WHERE action IN ('sc_search','yt_search','sc_batch')
+                FROM events WHERE action IN ('sc_search','yt_search','ytm_search','sc_batch')
             """)
             active_batches = await conn.fetchval(
                 "SELECT COUNT(*) FROM batch_live WHERE status='running'"
@@ -956,11 +971,15 @@ async def get_chart_data(source: str, days: int = 7) -> list[dict]:
     _FILTERS = {
         "ym":      "action IN ('export_liked','export_playlist','export_by_link','export_filtered')",
         "spotify": "action = 'spotify_export'",
-        "sc":      "action IN ('sc_search','yt_search','sc_batch')",
+        "sc":      "action IN ('sc_search','yt_search','ytm_search','sc_batch')",
     }
     filter_sql = _FILTERS.get(source, "")
     if not filter_sql:
         return []
+    days = max(1, min(int(days), 365))
+    tz = zoneinfo.ZoneInfo("Europe/Moscow")
+    today = datetime.now(tz).date()
+    start_dt = datetime.combine(today - timedelta(days=days - 1), datetime.min.time(), tzinfo=tz)
     try:
         async with _pool.acquire() as conn:
             rows = await conn.fetch(f"""
@@ -969,11 +988,9 @@ async def get_chart_data(source: str, days: int = 7) -> list[dict]:
                 FROM events
                 WHERE {filter_sql}
                   AND result IN ('success','stopped')
-                  AND ts >= NOW() - INTERVAL '{int(days)} days'
+                  AND ts >= $1
                 GROUP BY day ORDER BY day ASC
-            """)
-        tz = zoneinfo.ZoneInfo("Europe/Moscow")
-        today = datetime.now(tz).date()
+            """, start_dt)
         day_map = {r[0]: int(r[1]) for r in rows}
         return [
             {
@@ -992,7 +1009,7 @@ async def get_events_dashboard(limit: int = 50, source: str = "", offset: int = 
     _SOURCE_FILTERS = {
         "ym":      "('export_liked','export_playlist','export_by_link','export_filtered')",
         "spotify": "('spotify_export')",
-        "sc":      "('sc_search','yt_search','sc_batch')",
+        "sc":      "('sc_search','yt_search','ytm_search','sc_batch')",
     }
     try:
         async with _pool.acquire() as conn:
@@ -1124,7 +1141,7 @@ async def get_daily_digest_stats() -> dict:
             row = await conn.fetchrow("""
                 SELECT
                     COUNT(DISTINCT user_hash) AS users,
-                    COALESCE(SUM(CASE WHEN action IN ('sc_search','yt_search','sc_batch')
+                    COALESCE(SUM(CASE WHEN action IN ('sc_search','yt_search','ytm_search','sc_batch')
                                           AND result IN ('success','stopped')
                                      THEN COALESCE(track_count,1) ELSE 0 END), 0) AS tracks,
                     COUNT(CASE WHEN action='sc_batch' AND result IN ('success','stopped') THEN 1 END) AS batches,
@@ -1140,7 +1157,7 @@ async def get_daily_digest_stats() -> dict:
                 SELECT username, SUM(COALESCE(track_count,1)) AS total
                 FROM events
                 WHERE ts >= NOW() - INTERVAL '1 day'
-                  AND action IN ('sc_search','yt_search','sc_batch')
+                  AND action IN ('sc_search','yt_search','ytm_search','sc_batch')
                   AND result IN ('success','stopped')
                   AND username IS NOT NULL
                 GROUP BY username
@@ -1167,7 +1184,7 @@ async def resolve_user_id_by_username(username: str) -> int | None:
         async with _pool.acquire() as conn:
             for table in ("batch_whitelist", "banned_users", "batch_access_requests", "contact_messages"):
                 row = await conn.fetchrow(
-                    f"SELECT user_id FROM {table} WHERE lower(username) = $1 LIMIT 1",
+                    f"SELECT user_id FROM {table} WHERE LTRIM(LOWER(username), '@') = $1 LIMIT 1",
                     username_clean,
                 )
                 if row:

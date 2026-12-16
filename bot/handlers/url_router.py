@@ -33,23 +33,24 @@ _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r'music\.yandex\.(ru|com)/playlists/[^\s]+'), "ym_playlist"),
     (re.compile(r'music\.yandex\.(ru|com)/album/\d+'), "ym_album"),
     # Spotify
+    (re.compile(r'(?:https?://)?spotify\.link/[^\s]+'), "spotify_short"),
     (re.compile(r'open\.spotify\.com(?:/intl-[a-z-]+)?/track/[A-Za-z0-9]+'), "spotify_track"),
     (re.compile(r'open\.spotify\.com(?:/intl-[a-z-]+)?/playlist/[A-Za-z0-9]+'), "spotify_playlist"),
     (re.compile(r'open\.spotify\.com(?:/intl-[a-z-]+)?/album/[A-Za-z0-9]+'), "spotify_album"),
     # Apple Music (track before album)
-    (re.compile(r'music\.apple\.com/(?:[a-z]{2}/)?album/[^?\s]+/[0-9]+\?[^\s]*i=\d+'), "apple_track"),
-    (re.compile(r'music\.apple\.com/(?:[a-z]{2}/)?song/[^/\s]+/\d+'), "apple_track"),
-    (re.compile(r'music\.apple\.com/(?:[a-z]{2}/)?album/[^/\s]+/\d+'), "apple_album"),
+    (re.compile(r'music\.apple\.com/(?:[a-z]{2}/)?album/(?:[^?\s]+/)?[0-9]+\?[^\s]*i=\d+'), "apple_track"),
+    (re.compile(r'music\.apple\.com/(?:[a-z]{2}/)?song/(?:[^/\s]+/)?\d+'), "apple_track"),
+    (re.compile(r'music\.apple\.com/(?:[a-z]{2}/)?album/(?:[^/\s]+/)?\d+'), "apple_album"),
     # Deezer
-    (re.compile(r'(?:https?://)?deezer\.page\.link/[^\s]+'), "deezer_short"),
+    (re.compile(r'(?:https?://)?(?:deezer\.page\.link|link\.deezer\.com)/[^\s]+'), "deezer_short"),
     (re.compile(r'(?:www\.)?deezer\.com/(?:[a-z]{2}/)?track/\d+'), "deezer_track"),
     (re.compile(r'(?:www\.)?deezer\.com/(?:[a-z]{2}/)?album/\d+'), "deezer_album"),
     (re.compile(r'(?:www\.)?deezer\.com/(?:[a-z]{2}/)?playlist/\d+'), "deezer_playlist"),
     # YouTube (video / shorts / playlist links → direct download)
     (re.compile(r'(?:https?://)?music\.youtube\.com/watch[^\s]+'), "yt_music"),
-    (re.compile(r'(?:https?://)?(?:www\.)?youtube\.com/watch[^\s]+'), "yt_video"),
-    (re.compile(r'(?:https?://)?(?:www\.)?youtube\.com/shorts/[^\s]+'), "yt_video"),
-    (re.compile(r'(?:https?://)?(?:www\.|music\.)?youtube\.com/playlist[^\s]+'), "yt_playlist"),
+    (re.compile(r'(?:https?://)?(?:www\.|m\.)?youtube\.com/watch[^\s]+'), "yt_video"),
+    (re.compile(r'(?:https?://)?(?:www\.|m\.)?youtube\.com/shorts/[^\s]+'), "yt_video"),
+    (re.compile(r'(?:https?://)?(?:www\.|m\.|music\.)?youtube\.com/playlist[^\s]+'), "yt_playlist"),
     (re.compile(r'(?:https?://)?youtu\.be/[^\s]+'), "yt_video"),
     # SoundCloud / Bandcamp / Audiomack (track or album/playlist → direct yt-dlp download)
     (re.compile(r'(?:https?://)?(?:www\.|on\.)?soundcloud\.com/[^\s]+'), "sc_url"),
@@ -155,6 +156,8 @@ async def on_url_message(message: Message, state: FSMContext) -> None:
         await _start_external_collection(message, state, url, status)
     elif url_type == "deezer_short":
         await _open_deezer_short(message, state, url, status)
+    elif url_type == "spotify_short":
+        await _open_spotify_short(message, state, url, status)
     elif url_type in {"ym_track", "spotify_track", "apple_track", "deezer_track"}:
         await _search_link_track(message, state, url, status)
     else:
@@ -425,6 +428,24 @@ async def _open_deezer_short(event: Message | CallbackQuery, state: FSMContext, 
         await _search_link_track(event, state, resolved, status_msg)
     else:
         await _start_external_collection(event, state, resolved, status_msg)
+
+
+async def _open_spotify_short(event: Message | CallbackQuery, state: FSMContext, url: str, status_msg: Message) -> None:
+    import asyncio
+    from core.metadata_resolver import _resolve_redirect_sync, _normalize_url
+    from .spotify_router import load_spotify_url
+
+    user_id, username = _get_user_info(event)
+    try:
+        resolved = await asyncio.to_thread(_resolve_redirect_sync, _normalize_url(url))
+    except Exception as e:
+        log.warning("spotify_short redirect failed url=%s: %s", url, e)
+        await status_msg.edit_text("❌ Не удалось открыть ссылку Spotify.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[]))
+        return
+    if "/track/" in resolved:
+        await _search_link_track(event, state, resolved, status_msg)
+    else:
+        await load_spotify_url(status_msg, state, resolved, user_id, username)
 
 
 @router.callback_query(F.data == "url_detect:cancel")

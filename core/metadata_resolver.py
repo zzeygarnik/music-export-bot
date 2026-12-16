@@ -15,24 +15,28 @@ import urllib.request
 from typing import Any
 
 from config import settings
-from core.spotify_source import SpotifySource, _parse_spotify_item, fetch_spotify_embed_sync
-from core.ym_source import YandexMusicSource
+from core.spotify_source import SpotifySource, _parse_spotify_item
 
 log = logging.getLogger(__name__)
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
 _RE_DEEZER = re.compile(r"deezer\.com/(?:[a-z]{2}/)?(track|album|playlist)/(\d+)")
-_RE_DEEZER_SHORT = re.compile(r"deezer\.page\.link/[^\s]+")
-_RE_APPLE_TRACK_PARAM = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?(?:album|song)/[^?\s]+/[0-9]+.*[?&]i=(\d+)")
-_RE_APPLE_SONG = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?song/[^/\s]+/(\d+)")
-_RE_APPLE_ALBUM = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?album/[^/\s]+/(\d+)")
+_RE_DEEZER_SHORT = re.compile(r"(?:deezer\.page\.link|link\.deezer\.com)/[^\s]+")
+_RE_SPOTIFY_SHORT = re.compile(r"spotify\.link/[^\s]+")
+_RE_APPLE_TRACK_PARAM = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?(?:album|song)/(?:[^?\s]+/)?[0-9]+.*[?&]i=(\d+)")
+_RE_APPLE_SONG = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?song/(?:[^/\s]+/)?(\d+)")
+_RE_APPLE_ALBUM = re.compile(r"music\.apple\.com/(?:([a-z]{2})/)?album/(?:[^/\s]+/)?(\d+)")
 _RE_YM_TRACK = re.compile(r"music\.yandex\.(?:ru|com)(?:/album/(\d+))?/track/(\d+)")
 
 _VARIANT_KEYWORDS = (
     "slowed", "reverb", "nightcore", "8d", "sped up", "karaoke",
     "instrumental", "remix", "bootleg", "mashup", "live", "acoustic",
-    "cover", "concert", "mix", "edit",
+    "cover", "concert", "mix", "edit", "tribute",
+)
+_RE_VARIANT_KEYWORD = re.compile(
+    r"(?<!\w)(?:" + "|".join(re.escape(k) for k in _VARIANT_KEYWORDS) + r")(?!\w)",
+    re.IGNORECASE,
 )
 
 
@@ -159,15 +163,17 @@ def _apple_album_sync(album_id: str, country: str = "us") -> tuple[str, list[dic
 def _extract_meta_content(body: str, key: str) -> str:
     import html as _html
     m = re.search(
-        rf'<meta[^>]+(?:property|name)=["\']{re.escape(key)}["\'][^>]+content=["\']([^"\']+)["\']',
+        rf'<meta[^>]+(?:property|name)=["\']{re.escape(key)}["\'][^>]+content=(["\'])(.*?)\1',
         body,
+        re.DOTALL,
     )
     if not m:
         m = re.search(
-            rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(key)}["\']',
+            rf'<meta[^>]+content=(["\'])(.*?)\1[^>]+(?:property|name)=["\']{re.escape(key)}["\']',
             body,
+            re.DOTALL,
         )
-    return _html.unescape(m.group(1)).strip() if m else ""
+    return _html.unescape(m.group(2)).strip() if m else ""
 
 
 def _ym_track_ssr_sync(album_id: str, track_id: str) -> dict:
@@ -215,8 +221,10 @@ def _ym_track_sync(album_id: str, track_id: str, token: str = "") -> dict:
 
             client = Client(token).init()
             ref = f"{track_id}:{album_id}" if album_id else track_id
-            fetched = client.tracks([ref]) or client.tracks([track_id])
-            if fetched and fetched[0] is not None:
+            fetched = [t for t in (client.tracks([ref]) or []) if t is not None]
+            if not fetched and album_id:
+                fetched = [t for t in (client.tracks([track_id]) or []) if t is not None]
+            if fetched:
                 t = fetched[0]
                 artist = ", ".join(a.name for a in t.artists) if t.artists else ""
                 dur_ms = getattr(t, "duration_ms", None)
@@ -241,7 +249,7 @@ async def resolve_track_url(url: str, *, ym_token: str = "") -> dict:
     """Resolve a single-track URL (Spotify/Apple/Deezer/YM) to {'artist', 'title', 'duration'}."""
     norm = _normalize_url(url)
 
-    if _RE_DEEZER_SHORT.search(norm):
+    if _RE_DEEZER_SHORT.search(norm) or _RE_SPOTIFY_SHORT.search(norm):
         norm = await asyncio.to_thread(_resolve_redirect_sync, norm)
 
     sp = _parse_spotify_item(norm)
@@ -273,7 +281,7 @@ async def resolve_collection_url(url: str) -> tuple[str, list[dict]]:
     """Resolve an external album/playlist URL (Deezer / Apple Music / Spotify) to (title, tracks)."""
     norm = _normalize_url(url)
 
-    if _RE_DEEZER_SHORT.search(norm):
+    if _RE_DEEZER_SHORT.search(norm) or _RE_SPOTIFY_SHORT.search(norm):
         norm = await asyncio.to_thread(_resolve_redirect_sync, norm)
 
     m_dz = _RE_DEEZER.search(norm)
@@ -296,16 +304,28 @@ def _pick_metadata_hit(query: str, candidates: list[dict]) -> dict | None:
     from rapidfuzz import fuzz
 
     q_low = query.lower().strip()
+    is_single_word = len(q_low.split()) == 1
     best_item: dict | None = None
     best_score = 0.0
     for c in candidates:
         full = f"{c['artist']} {c['title']}".lower().strip()
         if not full:
             continue
-        score = max(
-            fuzz.token_sort_ratio(q_low, full),
-            fuzz.token_set_ratio(q_low, full) * 0.9,
-        )
+        title_low = (c.get("title") or "").lower().strip()
+        artist_low = (c.get("artist") or "").lower().strip()
+        if is_single_word:
+            score = max(
+                fuzz.ratio(q_low, title_low),
+                fuzz.ratio(q_low, artist_low) * 0.9,
+                fuzz.token_sort_ratio(q_low, full),
+            )
+        else:
+            score = max(
+                fuzz.token_sort_ratio(q_low, full),
+                fuzz.token_set_ratio(q_low, full) * 0.9,
+            )
+        if _RE_VARIANT_KEYWORD.search(full) and not _RE_VARIANT_KEYWORD.search(q_low):
+            score -= 25.0
         if score > best_score:
             best_score = score
             best_item = c
@@ -364,8 +384,7 @@ async def enrich_query_metadata(query: str) -> dict | None:
     q = (query or "").strip()
     if len(q) < 3 or "http://" in q or "https://" in q:
         return None
-    q_low = q.lower()
-    if any(kw in q_low for kw in _VARIANT_KEYWORDS):
+    if _RE_VARIANT_KEYWORD.search(q):
         return None
 
     for fetcher in (_search_deezer_sync, _search_itunes_sync):

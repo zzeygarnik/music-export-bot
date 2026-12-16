@@ -14,7 +14,9 @@ def _user_hash(user_id: int) -> str:
 
 def _parse_ts(val) -> datetime | None:
     """Convert ISO string or None to datetime; pass-through if already datetime."""
-    if val is None or isinstance(val, datetime):
+    if not val:
+        return None
+    if isinstance(val, datetime):
         return val
     return datetime.fromisoformat(val)
 
@@ -38,6 +40,8 @@ async def log_event(
         "[%s] user=%s action=%s result=%s tracks=%s detail=%s",
         now.isoformat(timespec="seconds"), _user_hash(user_id), action, result, track_count, detail,
     )
+    if db._pool is None:
+        return
     try:
         await db._pool.execute("""
             INSERT INTO events (ts, user_hash, username, action, result, track_count, detail)
@@ -53,6 +57,8 @@ async def update_batch_live(user_id: int, username: str | None, payload: dict) -
     """
     key = _user_hash(user_id)
     user_label = f"@{username}" if username else f"#{key}"
+    if db._pool is None:
+        return
     try:
         await db._pool.execute("""
             INSERT INTO batch_live

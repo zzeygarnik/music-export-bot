@@ -2,11 +2,11 @@ import asyncio
 import glob
 import logging
 import os
-import re
 import subprocess
 import time
 import uuid
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from config import settings
 
@@ -52,12 +52,37 @@ def _proxy_opts() -> dict:
     return {"proxy": proxy} if proxy else {}
 
 
+_YT_HOSTS = frozenset({"youtube.com", "youtu.be", "music.youtube.com", "m.youtube.com"})
+_SC_HOSTS = frozenset({"soundcloud.com", "on.soundcloud.com", "m.soundcloud.com", "snd.sc"})
+
+
+def _url_host(url: str) -> str:
+    if not url:
+        return ""
+    candidate = url if "://" in url else f"https://{url}"
+    try:
+        host = (urlsplit(candidate).hostname or "").lower()
+    except ValueError:
+        return ""
+    return host.removeprefix("www.")
+
+
 def _is_youtube_url(url: str) -> bool:
-    return any(h in url for h in ("youtube.com", "youtu.be", "music.youtube.com"))
+    host = _url_host(url)
+    return host in _YT_HOSTS or host.endswith(".youtube.com")
 
 
 def _is_soundcloud_url(url: str) -> bool:
-    return any(h in url for h in ("soundcloud.com", "on.soundcloud.com", "snd.sc"))
+    host = _url_host(url)
+    return host in _SC_HOSTS or host.endswith(".soundcloud.com")
+
+
+def _is_yt_bot_check(msg: str) -> bool:
+    low = msg.lower()
+    return (
+        "sign in to confirm you're not a bot" in low
+        or "sign in to confirm you\u2019re not a bot" in low
+    )
 
 
 def _url_proxy_opts(url: str = "") -> dict:
@@ -108,9 +133,8 @@ def _cookie_opts() -> dict:
 
 
 def _yt_cookie_opts() -> dict:
-    """Return yt-dlp cookiefile option for YouTube (prefers YT_COOKIE_FILE, falls back to SC_COOKIE_FILE)."""
-    f = settings.YT_COOKIE_FILE or settings.SC_COOKIE_FILE
-    return {"cookiefile": f} if f else {}
+    """Return yt-dlp cookiefile option for YouTube (never falls back to SoundCloud cookies)."""
+    return {"cookiefile": settings.YT_COOKIE_FILE} if settings.YT_COOKIE_FILE else {}
 
 
 def _yt_js_opts() -> dict:
@@ -154,15 +178,18 @@ class _BanCapturingLogger:
 def _search_sync(query: str, max_results: int = 5, platform: str = "sc") -> list[SCResult]:
     import yt_dlp  # lazy import — optional dep
 
-    # extract_flat breaks scsearch (entries come back without webpage_url).
-    # Without it yt-dlp fully resolves each result — slower but reliable.
+    # extract_flat="in_playlist" makes ytsearch 10-20x faster (~0.5s instead of ~12s)
+    # while preserving id/title/uploader/duration; scsearch still needs full extraction
+    # because flat SC entries omit webpage_url.
     ban_logger = _BanCapturingLogger()
     opts = {
         "quiet": False,
         "no_warnings": False,
         "noplaylist": False,
         "ignoreerrors": True,
+        "socket_timeout": 15,
         "logger": ban_logger,
+        **({"extract_flat": "in_playlist"} if platform == "yt" else {}),
         **(_proxy_opts() if platform == "sc" else ({"proxy": _yt_active_proxy} if _yt_active_proxy else {})),
         **(_cookie_opts() if platform == "sc" else {}),
     }
@@ -174,34 +201,37 @@ def _search_sync(query: str, max_results: int = 5, platform: str = "sc") -> list
             _raise_ban_or_geo(str(e), e)
         raise
 
-    # With ignoreerrors=True yt-dlp swallows 403/429 and returns None — detect via logger
-    if ban_logger.has_ban():
-        ban_msg = next(m for m in ban_logger.captured if _is_ban_error(m))
-        raise SCBanError(f"Ban detected during {platform.upper()} search: {ban_msg}")
-
-    if not info:
-        log.warning("%s search: extract_info returned None for query=%r", platform.upper(), query)
-        return []
-
-    entries = info.get("entries") or []
-    if not entries:
-        log.warning("%s search: no entries for query=%r, info keys=%s", platform.upper(), query, list(info.keys()))
-        return []
-
+    entries = (info.get("entries") or []) if info else []
     results: list[SCResult] = []
     for entry in entries:
         if not entry:
             continue
-        url = entry.get("webpage_url") or entry.get("url") or ""
+        url = entry.get("webpage_url") or entry.get("url") or entry.get("id") or ""
         if not url:
             log.debug("%s search: entry without url, title=%r", platform.upper(), entry.get("title"))
             continue
+        if platform == "yt" and not url.startswith("http"):
+            url = f"https://www.youtube.com/watch?v={url}"
         results.append(SCResult(
             url=url,
             title=entry.get("title") or "",
             artist=entry.get("uploader") or entry.get("channel") or "",
             duration=int(entry.get("duration") or 0),
         ))
+
+    # Only treat logger ban/geo errors as fatal if we got ZERO usable results —
+    # a single geo-blocked video in ytsearch5 must not discard the other 4 tracks.
+    if not results and ban_logger.has_ban():
+        ban_msg = next(m for m in ban_logger.captured if _is_ban_error(m))
+        _raise_ban_or_geo(f"Ban detected during {platform.upper()} search: {ban_msg}", SCBanError(ban_msg))
+
+    if not info:
+        log.warning("%s search: extract_info returned None for query=%r", platform.upper(), query)
+        return []
+    if not results:
+        log.warning("%s search: no entries for query=%r, info keys=%s", platform.upper(), query, list(info.keys()))
+        return []
+
     log.info("%s search query=%r → %d results", platform.upper(), query, len(results))
     return results
 
@@ -231,24 +261,35 @@ def _yt_extract_with_cookie_fallback(
             with yt_dlp.YoutubeDL({**base_opts, **extra_opts}) as ydl:
                 return ydl.extract_info(url, download=download)
         except yt_dlp.utils.DownloadError as e:
-            if _is_ban_error(str(e)) or idx == len(attempts) - 1:
-                if _is_ban_error(str(e)):
-                    _raise_ban_or_geo(str(e), e)
+            err_str = str(e)
+            is_last = idx == len(attempts) - 1
+            if _is_ban_error(err_str):
+                _raise_ban_or_geo(err_str, e)
+            if is_last:
+                if is_yt and _is_yt_bot_check(err_str):
+                    raise SCBanError(err_str) from e
                 raise
             log.info("YT extraction without cookies failed (%s), retrying with yt_cookies", e)
 
 
 def _download_sync(url: str, output_template: str) -> tuple[str, dict]:
-    # No FFmpegExtractAudio — SoundCloud already serves mp3/m4a natively.
-    # Re-encoding adds CPU time and inflates file size without quality gain.
-    # For YouTube: prefer format 140 (native m4a/128kbps) — WebM/Opus breaks
-    # seeking on iOS Telegram. m4a is always seekable.
+    # Prefer native mp3/m4a streams without unnecessary re-encoding:
+    # - YouTube: format 140 (native m4a/128k AAC) is seekable on iOS Telegram & Safari.
+    # - SoundCloud: prefer mp3/m4a (128k/160k) over 64k hls_opus.
     is_yt = _is_youtube_url(url)
-    yt_audio_format = "140/bestaudio[ext=m4a]/bestaudio/best" if is_yt else "bestaudio/best"
+    is_sc = _is_soundcloud_url(url)
+    if is_yt:
+        audio_format = "140/bestaudio[ext=m4a]/bestaudio/best"
+    elif is_sc:
+        audio_format = "bestaudio[ext=mp3]/bestaudio[ext=m4a]/bestaudio/best"
+    else:
+        audio_format = "bestaudio/best"
     base_opts = {
         "quiet": True,
         "no_warnings": True,
-        "format": yt_audio_format,
+        "noplaylist": True,
+        "socket_timeout": 15,
+        "format": audio_format,
         "outtmpl": output_template + ".%(ext)s",
         **_url_proxy_opts(url),
         **(_yt_js_opts() if is_yt else {}),
@@ -271,6 +312,7 @@ def _extract_url_info_sync(url: str) -> dict:
     base_opts = {
         "quiet": True,
         "no_warnings": True,
+        "socket_timeout": 15,
         "extract_flat": "in_playlist",
         **({"format": "140/bestaudio[ext=m4a]/bestaudio/best"} if is_yt else {}),
         **_url_proxy_opts(url),
@@ -299,17 +341,50 @@ def _cleanup_download_artifacts(output_template: str) -> None:
             pass
 
 
-async def download(url: str, user_id: int) -> tuple[str, dict]:
+def _transcode_to_m4a_sync(path: str) -> str:
+    """Convert non-iOS-seekable WebM/Opus fallback streams to faststart M4A (AAC 128k)."""
+    out_path = path.rsplit(".", 1)[0] + ".m4a"
+    try:
+        r = subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", path, "-vn",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart", out_path,
+            ],
+            capture_output=True,
+            timeout=120,
+        )
+        if r.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return out_path
+        log.warning("ffmpeg webm->m4a transcode failed: %s", r.stderr.decode(errors="replace")[-300:])
+    except Exception as e:
+        log.warning("ffmpeg webm->m4a transcode error for %s: %s", path, e)
+    if os.path.exists(out_path):
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+    return path
+
+
+async def download(url: str, user_id: int, *, skip_cover: bool = False) -> tuple[str, dict]:
     """Download audio from url, return (file_path, metadata). Retries once on failure."""
     last_exc: Exception | None = None
+    is_yt = _is_youtube_url(url)
     for attempt in range(2):
         output_template = f"/tmp/sc_{user_id}_{uuid.uuid4().hex[:12]}"
         try:
             ext, meta = await asyncio.to_thread(_download_sync, url, output_template)
             path = f"{output_template}.{ext}"
+            if is_yt and ext.lower() in ("webm", "opus"):
+                path = await asyncio.to_thread(_transcode_to_m4a_sync, path)
             thumbnail_url = meta.pop("thumbnail_url", "")
             meta = await asyncio.to_thread(_fix_metadata_sync, path, meta)
-            cover_path = await _embed_cover_async(path, thumbnail_url)
+            cover_path = "" if skip_cover else await _embed_cover_async(path, thumbnail_url)
             meta["cover_path"] = cover_path
             return path, meta
         except asyncio.CancelledError:
@@ -338,6 +413,7 @@ def _remux_mp3_sync(path: str) -> None:
         r = subprocess.run(
             ["ffmpeg", "-y", "-i", path, "-c:a", "copy", "-write_xing", "1", tmp],
             capture_output=True,
+            timeout=60,
         )
         if r.returncode == 0:
             os.replace(tmp, path)
@@ -362,6 +438,7 @@ def _fix_metadata_sync(path: str, meta: dict) -> dict:
     """
     artist = (meta.get("artist") or "").strip()
     title = (meta.get("title") or "").strip()
+    duration = int(meta.get("duration") or 0)
 
     try:
         import mutagen
@@ -373,6 +450,8 @@ def _fix_metadata_sync(path: str, meta: dict) -> dict:
                 title = tag_title
             if tag_artist:
                 artist = tag_artist
+            if duration <= 0 and getattr(audio, "info", None) and getattr(audio.info, "length", 0):
+                duration = int(round(audio.info.length))
     except Exception:
         pass
 
@@ -400,12 +479,31 @@ def _fix_metadata_sync(path: str, meta: dict) -> dict:
     if path.lower().endswith(".mp3"):
         _remux_mp3_sync(path)
 
-    return {"artist": artist, "title": title, "duration": meta.get("duration", 0)}
+    return {"artist": artist, "title": title, "duration": duration}
+
+
+def _normalize_jpeg_sync(image_bytes: bytes) -> bytes:
+    """Convert arbitrary image bytes (WebP, PNG, etc.) into valid RGB JPEG for tag embedding."""
+    if not image_bytes:
+        return image_bytes
+    # Already a JPEG (SOI marker FF D8 FF)
+    if image_bytes[:3] == b"\xff\xd8\xff":
+        return image_bytes
+    try:
+        from PIL import Image
+        import io
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+    except Exception:
+        return image_bytes
 
 
 def _embed_cover_sync(path: str, cover_bytes: bytes) -> None:
-    """Embed cover art into audio file using mutagen. Silent on failure."""
+    """Embed cover art into audio file using mutagen as valid JPEG. Silent on failure."""
     ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+    jpeg_bytes = _normalize_jpeg_sync(cover_bytes)
     try:
         if ext == "mp3":
             from mutagen.id3 import ID3, APIC
@@ -420,13 +518,13 @@ def _embed_cover_sync(path: str, cover_bytes: bytes) -> None:
                 mime="image/jpeg",
                 type=3,
                 desc="Cover",
-                data=cover_bytes,
+                data=jpeg_bytes,
             ))
             tags.save(path)
         elif ext in ("m4a", "mp4"):
             from mutagen.mp4 import MP4, MP4Cover
             audio = MP4(path)
-            audio["covr"] = [MP4Cover(cover_bytes, imageformat=MP4Cover.FORMAT_JPEG)]
+            audio["covr"] = [MP4Cover(jpeg_bytes, imageformat=MP4Cover.FORMAT_JPEG)]
             audio.save()
     except Exception as e:
         log.debug("Cover embed failed for %s: %s", path, e)
@@ -527,6 +625,7 @@ def _check_main_ip_sync() -> bool:
         "no_warnings": False,
         "noplaylist": True,
         "ignoreerrors": True,
+        "socket_timeout": 10,
         "logger": ban_logger,
         # intentionally no proxy — testing main IP regardless of _active_proxy
         **_cookie_opts(),

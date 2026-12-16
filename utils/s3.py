@@ -1,4 +1,4 @@
-"""MinIO/S3 storage client — upload, dedup, presign.
+"""MinIO/S3 storage client — upload and MD5 deduplication.
 
 MD5 hash = object key, so identical files are stored once.
 All blocking boto3 calls are wrapped in asyncio.to_thread.
@@ -6,6 +6,7 @@ All blocking boto3 calls are wrapped in asyncio.to_thread.
 import asyncio
 import hashlib
 import logging
+import os
 from functools import lru_cache
 
 import boto3
@@ -16,6 +17,24 @@ from config import settings
 
 log = logging.getLogger(__name__)
 
+_AUDIO_MIME_MAP = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+    ".webm": "audio/webm",
+}
+
+
+def content_type_for_path(path: str) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    return _AUDIO_MIME_MAP.get(ext, "audio/mpeg")
+
 
 @lru_cache(maxsize=1)
 def _client():
@@ -25,7 +44,12 @@ def _client():
         endpoint_url=f"{scheme}://{settings.MINIO_ENDPOINT}",
         aws_access_key_id=settings.MINIO_ACCESS_KEY,
         aws_secret_access_key=settings.MINIO_SECRET_KEY,
-        config=Config(signature_version="s3v4"),
+        config=Config(
+            signature_version="s3v4",
+            connect_timeout=10,
+            read_timeout=30,
+            retries={"max_attempts": 3},
+        ),
         region_name="us-east-1",
     )
 
@@ -51,21 +75,8 @@ def _exists(key: str) -> bool:
 def _upload(path: str, key: str) -> None:
     _client().upload_file(
         path, settings.MINIO_BUCKET, key,
-        ExtraArgs={"ContentType": "audio/mpeg"},
+        ExtraArgs={"ContentType": content_type_for_path(path)},
     )
-
-
-def _presign(key: str, expires: int) -> str:
-    url: str = _client().generate_presigned_url(
-        "get_object",
-        Params={"Bucket": settings.MINIO_BUCKET, "Key": key},
-        ExpiresIn=expires,
-    )
-    if settings.MINIO_PUBLIC_URL:
-        scheme = "https" if settings.MINIO_SECURE else "http"
-        internal = f"{scheme}://{settings.MINIO_ENDPOINT}"
-        url = url.replace(internal, settings.MINIO_PUBLIC_URL.rstrip("/"), 1)
-    return url
 
 
 def _init_bucket() -> None:
@@ -113,8 +124,3 @@ async def upload_if_needed(path: str) -> str:
     else:
         log.debug("S3 dedup hit key=%s", key)
     return key
-
-
-async def get_presigned_url(key: str, expires: int = 7200) -> str:
-    """Generate a presigned GET URL for the given object key."""
-    return await asyncio.to_thread(_presign, key, expires)

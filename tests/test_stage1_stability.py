@@ -315,6 +315,10 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
                 resp = await client.get("/api/player/stream/fid_ok", params={"tma": init_ok})
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(await resp.read(), b"abcdef")
+                for _ in range(20):
+                    if closed:
+                        break
+                    await asyncio.sleep(0.01)
                 self.assertTrue(closed, "boto3 streaming Body was not closed")
                 bot.get_file.assert_not_awaited()
 

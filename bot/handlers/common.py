@@ -695,7 +695,9 @@ async def rotate_yt_proxy(bot) -> bool:
         return True
 
 
-async def download_with_proxy_rotation(url: str, user_id: int, bot) -> tuple[str, dict]:
+async def download_with_proxy_rotation(
+    url: str, user_id: int, bot, *, skip_cover: bool = False,
+) -> tuple[str, dict]:
     """Download from SC with automatic proxy rotation on IP ban errors.
 
     Tries the current proxy/IP first. On SCBanError rotates to the next proxy
@@ -712,9 +714,9 @@ async def download_with_proxy_rotation(url: str, user_id: int, bot) -> tuple[str
     rotated = False
     for attempt in range(max_attempts):
         try:
-            result = await sc_downloader.download(url, user_id)
+            result = await sc_downloader.download(url, user_id, skip_cover=skip_cover)
             if rotated:
-                proxy_label = sc_downloader.get_active_proxy() or get_server_ip_label()
+                proxy_label = mask_proxy_url(sc_downloader.get_active_proxy() or get_server_ip_label())
                 await _notify_proxy_result(bot, proxy_label, success=True,
                                            detail="Скачивание прошло успешно.")
             return result
@@ -726,10 +728,12 @@ async def download_with_proxy_rotation(url: str, user_id: int, bot) -> tuple[str
         except Exception:
             raise  # non-ban errors propagate immediately
     # Should not be reached, but satisfy type-checker
-    return await sc_downloader.download(url, user_id)
+    return await sc_downloader.download(url, user_id, skip_cover=skip_cover)
 
 
-async def download_yt_with_proxy_rotation(url: str, user_id: int, bot, on_geo_block=None) -> tuple[str, dict]:
+async def download_yt_with_proxy_rotation(
+    url: str, user_id: int, bot, on_geo_block=None, *, skip_cover: bool = False,
+) -> tuple[str, dict]:
     """Download from YouTube with automatic proxy rotation on ban errors.
 
     Uses _yt_proxy_index independently from SC. Smart allocation prefers
@@ -746,9 +750,9 @@ async def download_yt_with_proxy_rotation(url: str, user_id: int, bot, on_geo_bl
     rotated = False
     for attempt in range(max_attempts):
         try:
-            result = await sc_downloader.download(url, user_id)
+            result = await sc_downloader.download(url, user_id, skip_cover=skip_cover)
             if rotated:
-                proxy_label = sc_downloader.get_yt_active_proxy() or get_server_ip_label()
+                proxy_label = mask_proxy_url(sc_downloader.get_yt_active_proxy() or get_server_ip_label())
                 if settings.ADMIN_ID:
                     try:
                         await bot.send_message(
@@ -775,7 +779,7 @@ async def download_yt_with_proxy_rotation(url: str, user_id: int, bot, on_geo_bl
                 raise
         except Exception:
             raise
-    result = await sc_downloader.download(url, user_id)
+    result = await sc_downloader.download(url, user_id, skip_cover=skip_cover)
     if rotated:
         reset_yt_proxy()
     return result

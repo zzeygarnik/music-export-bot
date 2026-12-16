@@ -802,6 +802,7 @@ async def _send_chat_cache(
     asyncio.create_task(log_track_sent(
         user_id, file_id, artist, title, provider,
         sent.audio.duration, sent.audio.thumbnail.file_id if sent.audio.thumbnail else None,
+        message_id=sent.message_id,
     ))
     await log_event(user_id, username, f"{provider}_search", "success", track_count=1, detail=f"{artist} — {title}")
     await status.delete()
@@ -1852,6 +1853,20 @@ async def on_tsel_cancel(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(SCBatchFlow.sc_resume_choice)
 
 
+_SAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_ALLOWED_AUDIO_EXTS = frozenset({".mp3", ".m4a", ".ogg", ".oga", ".opus", ".flac", ".wav", ".aac"})
+
+
+def _safe_audio_filename(artist: str, title: str, path: str) -> str:
+    """Build a sanitized audio filename preserving the real container extension."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in _ALLOWED_AUDIO_EXTS:
+        ext = ".mp3"
+    base = f"{artist} - {title}" if (artist and title) else (title or artist or "track")
+    clean = _SAFE_FILENAME_RE.sub("-", base).strip(" .") or "track"
+    return f"{clean[:180]}{ext}"
+
+
 # ── SC delivery helpers ───────────────────────────────────────────────────────
 
 async def remember_delivered_track(
@@ -1929,20 +1944,21 @@ async def _sc_download_and_send(
             log.warning("SC send_audio (cache) failed user=%s, falling back to download: %s", user_id, e)
             await delete_cached_file_id(cached_key)
 
+    skip_dl_cover = bool(canonical_cover_url)
     try:
         if source == "direct":
-            path, meta = await sc_downloader.download(result.url, user_id)
+            path, meta = await sc_downloader.download(result.url, user_id, skip_cover=skip_dl_cover)
         elif source == "sc":
-            path, meta = await download_with_proxy_rotation(result.url, user_id, msg.bot)
+            path, meta = await download_with_proxy_rotation(result.url, user_id, msg.bot, skip_cover=skip_dl_cover)
         else:
             try:
-                path, meta = await download_yt_with_proxy_rotation(result.url, user_id, msg.bot)
+                path, meta = await download_yt_with_proxy_rotation(result.url, user_id, msg.bot, skip_cover=skip_dl_cover)
             finally:
                 reset_yt_proxy()
     except sc_downloader.SCBanError as e:
         log.warning("%s download blocked user=%s url=%s: %s", source, user_id, result.url, e)
         await log_event(user_id, username, event_action, "error", detail="ban_all_proxies")
-        if source == "yt":
+        if source in ("yt", "ytm"):
             await msg.edit_text(
                 "❌ YouTube заблокировал скачивание аудио с этого видео.",
                 reply_markup=sc_cancel_keyboard(),
@@ -1970,7 +1986,7 @@ async def _sc_download_and_send(
             ))
         error_text = (
             "❌ Не удалось скачать аудио с YouTube."
-            if source == "yt"
+            if source in ("yt", "ytm")
             else "❌ Не удалось скачать трек. Возможно, трек доступен только по подписке Go+."
         )
         await msg.edit_text(error_text, reply_markup=sc_cancel_keyboard())
@@ -2010,7 +2026,7 @@ async def _sc_download_and_send(
                 return None
 
         send_coro = msg.answer_audio(
-            audio=FSInputFile(path, filename=f"{disp_artist} - {disp_title}.mp3"),
+            audio=FSInputFile(path, filename=_safe_audio_filename(disp_artist, disp_title, path)),
             title=canonical_title or meta.get("title") or result.title,
             performer=canonical_artist or meta.get("artist") or result.artist,
             duration=actual_dur,
@@ -2099,8 +2115,16 @@ async def _send_as_zip(
     try:
         def _build_zip():
             with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_STORED) as zf:
+                seen_names: set[str] = set()
                 for artist, title, file_path in tracks:
-                    safe_name = f"{artist} - {title}.mp3".replace("/", "-").replace("\\", "-")
+                    safe_name = _safe_audio_filename(artist, title, file_path)
+                    if safe_name in seen_names:
+                        stem, ext = os.path.splitext(safe_name)
+                        n = 2
+                        while f"{stem} ({n}){ext}" in seen_names:
+                            n += 1
+                        safe_name = f"{stem} ({n}){ext}"
+                    seen_names.add(safe_name)
                     zf.write(file_path, safe_name)
         await asyncio.to_thread(_build_zip)
 
@@ -2309,7 +2333,7 @@ async def _run_batch_download(
                 try:
                     actual_dur = r.meta.get("duration") or r.duration or None
                     sent_msg = await progress_msg.answer_audio(
-                        audio=FSInputFile(r.path, filename=f"{r.artist} - {r.title}.mp3"),
+                        audio=FSInputFile(r.path, filename=_safe_audio_filename(r.artist, r.title, r.path)),
                         title=r.title or r.meta.get("title"),
                         performer=r.artist or r.meta.get("artist"),
                         duration=actual_dur,
