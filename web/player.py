@@ -13,11 +13,15 @@ import uuid
 from aiohttp import web as aiohttp_web
 
 from bot.handlers.import_router import _api_player_import_start
+from config import settings
 from utils import db
 from web.security import (
     PLAYER_SESSION_COOKIE,
     PLAYER_SESSION_TTL,
+    PWA_SESSION_TTL,
     authenticate_player_request,
+    consume_player_magic_token,
+    create_player_magic_token,
     create_player_session,
     is_https_request,
     resolve_asset_path,
@@ -78,6 +82,131 @@ async def _miniapp_asset(req: aiohttp_web.Request) -> aiohttp_web.Response:
     return aiohttp_web.Response(body=data, content_type=ct, headers={"Cache-Control": cache_hdr})
 
 
+_PWA_LINK_EXPIRED_HTML = """\
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ZGRNK Music — Ссылка устарела</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#0d0d14; color:#e4e1ec; font-family:system-ui,-apple-system,sans-serif; padding:24px; }
+  .card { max-width:340px; width:100%; background:#1b1b22; border:1px solid rgba(255,255,255,.1);
+          border-radius:20px; padding:28px 24px; text-align:center; }
+  h1 { margin:0 0 10px; font-size:18px; color:#ddb7ff; }
+  p { margin:0; font-size:14px; color:#cfc2d6; line-height:1.5; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Ссылка устарела</h1>
+    <p>Одноразовая ссылка для входа уже использована или истекла. Открой плеер в Telegram-боте и нажми кнопку снова.</p>
+  </div>
+</body>
+</html>"""
+
+
+async def _miniapp_manifest(request: aiohttp_web.Request) -> aiohttp_web.Response:
+    path = os.path.join(_MINIAPP_DIR, "manifest.webmanifest")
+    if not os.path.exists(path):
+        return aiohttp_web.Response(status=404)
+    data = await asyncio.to_thread(_read_bytes_file, path)
+    return aiohttp_web.Response(
+        body=data,
+        content_type="application/manifest+json",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+async def _miniapp_sw(request: aiohttp_web.Request) -> aiohttp_web.Response:
+    path = os.path.join(_MINIAPP_DIR, "sw.js")
+    if not os.path.exists(path):
+        return aiohttp_web.Response(status=404)
+    data = await asyncio.to_thread(_read_bytes_file, path)
+    return aiohttp_web.Response(
+        body=data,
+        content_type="application/javascript",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Service-Worker-Allowed": "/player/",
+        },
+    )
+
+
+async def _miniapp_icon(request: aiohttp_web.Request) -> aiohttp_web.Response:
+    fname = request.match_info["filename"]
+    target = resolve_asset_path(os.path.join(_MINIAPP_DIR, "icons"), fname)
+    if target is None:
+        return aiohttp_web.Response(status=404)
+    ct = "image/png" if fname.endswith(".png") else ("image/svg+xml" if fname.endswith(".svg") else "application/octet-stream")
+    data = await asyncio.to_thread(_read_bytes_file, str(target))
+    return aiohttp_web.Response(
+        body=data,
+        content_type=ct,
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
+
+
+def _public_base_url(request: aiohttp_web.Request) -> str:
+    if settings.WEBHOOK_URL:
+        return settings.WEBHOOK_URL.rstrip("/")
+    scheme = "https" if is_https_request(request) else request.scheme
+    return f"{scheme}://{request.host}"
+
+
+async def _api_player_magic(request: aiohttp_web.Request) -> aiohttp_web.Response:
+    """Issue a 3-minute single-use login URL for opening/installing the standalone PWA in Chrome/Safari."""
+    user_id, err = await authenticate_player_request(request, allow_query_tma=False)
+    if err is not None:
+        return err
+    redis = request.app.get("redis")
+    if redis is None:
+        return aiohttp_web.Response(
+            status=503, text='{"error":"storage_unavailable"}', content_type="application/json"
+        )
+    token = await create_player_magic_token(redis, user_id)
+    url = f"{_public_base_url(request)}/player/auth?token={token}"
+    return aiohttp_web.Response(
+        text=json.dumps({"ok": True, "url": url}),
+        content_type="application/json",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def _player_magic_auth(request: aiohttp_web.Request) -> aiohttp_web.Response:
+    """Consume single-use magic token, set a 90-day HttpOnly PWA cookie, and redirect to /player/."""
+    token = (request.query.get("token") or "").strip()
+    redis = request.app.get("redis")
+    user_id = await consume_player_magic_token(redis, token)
+    if not user_id:
+        return aiohttp_web.Response(
+            status=400,
+            text=_PWA_LINK_EXPIRED_HTML,
+            content_type="text/html",
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+    if user_id != settings.ADMIN_ID and await db.is_banned(user_id):
+        return aiohttp_web.Response(status=403, text="Forbidden")
+
+    sid = await create_player_session(redis, user_id, ttl=PWA_SESSION_TTL, pwa=True)
+    https = is_https_request(request)
+    resp = aiohttp_web.HTTPFound(
+        "/player/",
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+    resp.set_cookie(
+        PLAYER_SESSION_COOKIE,
+        sid,
+        max_age=PWA_SESSION_TTL,
+        httponly=True,
+        secure=https,
+        samesite="Lax",
+        path="/",
+    )
+    raise resp
+
+
 async def _api_player_session(request: aiohttp_web.Request) -> aiohttp_web.Response:
     """Exchange Telegram initData header for an HttpOnly player_session cookie."""
     user_id, err = await authenticate_player_request(request, allow_query_tma=False)
@@ -113,7 +242,20 @@ async def _api_player_tracks(request: aiohttp_web.Request) -> aiohttp_web.Respon
     except ValueError:
         limit = 500
     tracks = await db.get_user_track_history(user_id, limit)
-    return aiohttp_web.Response(text=json.dumps(tracks), content_type="application/json")
+    resp = aiohttp_web.Response(text=json.dumps(tracks), content_type="application/json")
+    # Refresh browser cookie lifetime for active standalone PWA users (sliding 90-day cookie)
+    if not request.headers.get("X-Tg-Init-Data") and request.cookies.get(PLAYER_SESSION_COOKIE):
+        https = is_https_request(request)
+        resp.set_cookie(
+            PLAYER_SESSION_COOKIE,
+            request.cookies[PLAYER_SESSION_COOKIE],
+            max_age=PWA_SESSION_TTL,
+            httponly=True,
+            secure=https,
+            samesite="Lax",
+            path="/",
+        )
+    return resp
 
 
 async def _api_player_delete(request: aiohttp_web.Request) -> aiohttp_web.Response:
@@ -328,8 +470,13 @@ async def _api_player_playlist_tracks_remove(request: aiohttp_web.Request) -> ai
 def register_player_routes(web_app: aiohttp_web.Application) -> None:
     web_app.router.add_get("/player", _miniapp_handler)
     web_app.router.add_get("/player/", _miniapp_handler)
+    web_app.router.add_get("/player/auth", _player_magic_auth)
+    web_app.router.add_get("/player/manifest.webmanifest", _miniapp_manifest)
+    web_app.router.add_get("/player/sw.js", _miniapp_sw)
+    web_app.router.add_get("/player/icons/{filename}", _miniapp_icon)
     web_app.router.add_get("/player/assets/{filename}", _miniapp_asset)
     web_app.router.add_post("/api/player/session", _api_player_session)
+    web_app.router.add_post("/api/player/magic", _api_player_magic)
     web_app.router.add_get("/api/player/tracks", _api_player_tracks)
     web_app.router.add_get("/api/player/stream/{file_id}", _api_player_stream, allow_head=True)
     web_app.router.add_get("/api/player/thumb/{file_id}", _api_player_thumb)

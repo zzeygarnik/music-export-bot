@@ -44,12 +44,18 @@ export interface TelegramWebApp {
   ready: () => void;
   expand: () => void;
   close: () => void;
+  openLink?: (url: string, options?: { try_instant_view?: boolean }) => void;
   sendData?: (data: string) => void;
   onEvent?: (eventType: string, cb: (...args: unknown[]) => void) => void;
   offEvent?: (eventType: string, cb: (...args: unknown[]) => void) => void;
   showConfirm?: (message: string, cb: (confirmed: boolean) => void) => void;
   BackButton?: TelegramBackButton;
   HapticFeedback?: TelegramHapticFeedback;
+}
+
+export interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
 declare global {

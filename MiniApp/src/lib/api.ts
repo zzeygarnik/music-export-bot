@@ -88,8 +88,16 @@ async function apiFetch(input: string, init: RequestInit = {}, retryAuth = true)
   return res;
 }
 
+export class AuthRequiredError extends Error {
+  constructor() {
+    super('unauthorized');
+    this.name = 'AuthRequiredError';
+  }
+}
+
 export async function fetchTracks(): Promise<Track[]> {
   const res = await apiFetch('/api/player/tracks?limit=500');
+  if (res.status === 401) throw new AuthRequiredError();
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data: ApiTrack[] = await res.json();
   return data.map((t) => ({
@@ -102,6 +110,48 @@ export async function fetchTracks(): Promise<Track[]> {
     source: mapSource(t.source),
     isFavorite: Boolean(t.is_favorite),
   }));
+}
+
+export async function createMagicLinkApi(): Promise<string | null> {
+  const res = await apiFetch('/api/player/magic', { method: 'POST' });
+  if (!res.ok) return null;
+  try {
+    const data = await res.json();
+    return typeof data.url === 'string' ? data.url : null;
+  } catch {
+    return null;
+  }
+}
+
+const coverDataCache = new Map<string, string>();
+
+/** Fetch an authenticated cover URL and convert it to a data: URL so Chrome's Android
+ * MediaSession always receives a crisp decoded Bitmap (for lockscreen & WallPaperPlus). */
+export async function fetchCoverDataUrl(coverUrl: string): Promise<string | null> {
+  if (!coverUrl) return null;
+  const cached = coverDataCache.get(coverUrl);
+  if (cached) return cached;
+  try {
+    const res = await fetch(coverUrl, { credentials: 'same-origin' });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const dataUrl = await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    });
+    if (dataUrl) {
+      if (coverDataCache.size >= 30) {
+        const first = coverDataCache.keys().next().value;
+        if (first) coverDataCache.delete(first);
+      }
+      coverDataCache.set(coverUrl, dataUrl);
+    }
+    return dataUrl;
+  } catch {
+    return null;
+  }
 }
 
 export async function deleteTrackApi(fileId: string): Promise<boolean> {

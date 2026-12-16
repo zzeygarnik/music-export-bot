@@ -1,14 +1,17 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence } from 'motion/react';
 import { Virtuoso } from 'react-virtuoso';
-import { Heart, ListPlus, Search, X } from 'lucide-react';
-import type { Playlist, RepeatMode, TabId, Track } from './types';
+import { Download, Heart, ListPlus, Search, Smartphone, X } from 'lucide-react';
+import type { BeforeInstallPromptEvent, Playlist, RepeatMode, TabId, Track } from './types';
 import {
+  AuthRequiredError,
   addTrackToPlaylistApi,
   buildStreamUrl,
+  createMagicLinkApi,
   createPlaylistApi,
   deletePlaylistApi,
   deleteTrackApi,
+  fetchCoverDataUrl,
   fetchPlaylists,
   fetchTracks,
   getInitData,
@@ -34,15 +37,34 @@ interface ConfirmState {
   onConfirm: () => void;
 }
 
+function isStandaloneMode(): boolean {
+  return (
+    window.matchMedia?.('(display-mode: standalone)')?.matches === true ||
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true
+  );
+}
+
+function isIosSafari(): boolean {
+  const ua = navigator.userAgent;
+  return /iP(hone|ad|od)/.test(ua) && /WebKit/.test(ua) && !/CriOS|FxiOS/.test(ua);
+}
+
 export default function App() {
   const [tracks, setTracks] = useState<Track[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [loading, setLoading] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>('library');
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Playback state keyed strictly by track.id (eliminates index-shift bugs on delete/filter/refresh)
+  // PWA install & Telegram detection
+  const isTelegram = Boolean(getInitData());
+  const [standalone, setStandalone] = useState(() => isStandaloneMode());
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [openingPwa, setOpeningPwa] = useState(false);
+
+  // Playback state keyed strictly by track.id
   const [playingTrackId, setPlayingTrackId] = useState<string | null>(null);
   const [queueIds, setQueueIds] = useState<string[]>([]);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -66,12 +88,12 @@ export default function App() {
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToastMsg(null), 2600);
+    toastTimerRef.current = setTimeout(() => setToastMsg(null), 2800);
   }, []);
 
   const askConfirm = useCallback((message: string, confirmLabel: string, onConfirm: () => void) => {
     const tg = window.Telegram?.WebApp;
-    if (tg?.showConfirm) {
+    if (tg?.showConfirm && getInitData()) {
       tg.showConfirm(message, (ok) => {
         if (ok) onConfirm();
       });
@@ -80,7 +102,6 @@ export default function App() {
     setConfirmState({ message, confirmLabel, onConfirm });
   }, []);
 
-  // Stable refs for engine / MediaSession callbacks
   const tracksById = useMemo(() => {
     const map = new Map<string, Track>();
     for (const t of tracks) map.set(t.id, t);
@@ -96,10 +117,13 @@ export default function App() {
   const userWantsPlayRef = useRef(false);
   const prevVolumeRef = useRef(1);
   const shuffleHistoryRef = useRef<string[]>([]);
+  const nextShuffleIdRef = useRef<string | null>(null);
   const retriedAuthIdsRef = useRef<Set<string>>(new Set());
-  const handleNextRef = useRef<() => void>(() => {});
+  const handleNextRef = useRef<(fromEnded?: boolean) => void>(() => {});
   const handlePrevRef = useRef<() => void>(() => {});
-  const playTrackByIdRef = useRef<(trackId: string, queue?: string[]) => Promise<void>>(async () => {});
+  const playTrackByIdRef = useRef<
+    (trackId: string, queue?: string[], fromEnded?: boolean) => Promise<void>
+  >(async () => {});
 
   useEffect(() => {
     tracksRef.current = tracks;
@@ -138,37 +162,99 @@ export default function App() {
   }, [activeTab, favoriteTracks, tracks, searchQuery]);
 
   // ------------------------------------------------------------------
-  // Media Session metadata
+  // Capture Chrome PWA install prompt (Android WebAPK / Desktop PWA)
+  // ------------------------------------------------------------------
+  useEffect(() => {
+    const onPrompt = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onInstalled = () => {
+      setInstallPrompt(null);
+      setStandalone(true);
+      showToast('ZGRNK Music установлено на экран!');
+    };
+    window.addEventListener('beforeinstallprompt', onPrompt);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onPrompt);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, [showToast]);
+
+  // ------------------------------------------------------------------
+  // Media Session metadata (upgrades artwork to data: URL for WallPaperPlus / Android)
   // ------------------------------------------------------------------
   const updateMediaSession = useCallback((track: Track) => {
     if (!('mediaSession' in navigator)) return;
+    const absCover = track.coverUrl
+      ? new URL(track.coverUrl, window.location.origin).href
+      : '';
+    const fallbackIcon = new URL('/player/icons/icon-512.png', window.location.origin).href;
+
     navigator.mediaSession.metadata = new MediaMetadata({
       title: track.title,
       artist: track.artist,
-      artwork: track.coverUrl
-        ? [{ src: track.coverUrl, sizes: '512x512', type: 'image/jpeg' }]
-        : [],
+      album: 'ZGRNK Music',
+      artwork: [
+        { src: absCover || fallbackIcon, sizes: '512x512', type: absCover ? 'image/jpeg' : 'image/png' },
+      ],
     });
+
+    if (track.coverUrl) {
+      const targetId = track.id;
+      fetchCoverDataUrl(track.coverUrl).then((dataUrl) => {
+        if (!dataUrl || !('mediaSession' in navigator)) return;
+        const activeId = playingTrackIdRef.current ?? tracksRef.current[0]?.id;
+        if (activeId !== targetId) return;
+        const fresh = tracksByIdRef.current.get(targetId) ?? track;
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: fresh.title,
+          artist: fresh.artist,
+          album: 'ZGRNK Music',
+          artwork: [{ src: dataUrl, sizes: '512x512', type: 'image/jpeg' }],
+        });
+      });
+    }
   }, []);
 
   // ------------------------------------------------------------------
-  // Prewarm next track in active queue (keyed strictly by track.id)
+  // Pre-select & pre-warm next track (both sequential AND Shuffle!)
   // ------------------------------------------------------------------
-  const prewarmNext = useCallback((trackId: string, queue: string[]) => {
-    if (isShuffleRef.current || queue.length < 2) return;
-    const idx = queue.indexOf(trackId);
-    if (idx < 0) return;
-    const nextId = queue[(idx + 1) % queue.length];
-    if (nextId && nextId !== trackId) {
-      audioEngine.prewarm(nextId, buildStreamUrl(nextId));
-    }
+  const pickNextShuffleId = useCallback((currentId: string, queue: string[]): string | null => {
+    const candidates = queue.filter((id) => id !== currentId && tracksByIdRef.current.has(id));
+    if (candidates.length === 0) return null;
+    return candidates[Math.floor(Math.random() * candidates.length)];
   }, []);
+
+  const prewarmNext = useCallback(
+    (trackId: string, queue: string[]) => {
+      if (queue.length < 2) {
+        nextShuffleIdRef.current = null;
+        return;
+      }
+      if (isShuffleRef.current) {
+        const nextId = pickNextShuffleId(trackId, queue);
+        nextShuffleIdRef.current = nextId;
+        if (nextId) audioEngine.prewarm(nextId, buildStreamUrl(nextId));
+        return;
+      }
+      nextShuffleIdRef.current = null;
+      const idx = queue.indexOf(trackId);
+      if (idx < 0) return;
+      const nextId = queue[(idx + 1) % queue.length];
+      if (nextId && nextId !== trackId) {
+        audioEngine.prewarm(nextId, buildStreamUrl(nextId));
+      }
+    },
+    [pickNextShuffleId],
+  );
 
   // ------------------------------------------------------------------
   // Core playback
   // ------------------------------------------------------------------
   const playTrackById = useCallback(
-    async (trackId: string, explicitQueue?: string[]) => {
+    async (trackId: string, explicitQueue?: string[], fromEnded = false) => {
       const track = tracksByIdRef.current.get(trackId);
       if (!track) return;
 
@@ -189,7 +275,9 @@ export default function App() {
       updateMediaSession(track);
 
       try {
-        const started = await audioEngine.playTrack(track.id, buildStreamUrl(track.id));
+        const started = await audioEngine.playTrack(track.id, buildStreamUrl(track.id), {
+          fromEnded,
+        });
         if (started) {
           retriedAuthIdsRef.current.delete(track.id);
           prewarmNext(track.id, activeQueue);
@@ -251,30 +339,38 @@ export default function App() {
     return tracksRef.current.map((t) => t.id);
   }, []);
 
-  const handleNext = useCallback(() => {
-    const queue = getEffectiveQueue();
-    if (queue.length === 0) return;
-    hapticImpact('light');
-    const curId = playingTrackIdRef.current;
-    if (curId) {
-      shuffleHistoryRef.current = [...shuffleHistoryRef.current.slice(-49), curId];
-    }
-    if (isShuffleRef.current && queue.length > 1) {
-      const candidates = queue.filter((id) => id !== curId);
-      const nextId = candidates[Math.floor(Math.random() * candidates.length)];
-      playTrackById(nextId, queue);
-      return;
-    }
-    const idx = curId ? queue.indexOf(curId) : -1;
-    const nextId = queue[(idx + 1) % queue.length];
-    playTrackById(nextId, queue);
-  }, [getEffectiveQueue, playTrackById]);
+  const handleNext = useCallback(
+    (fromEnded = false) => {
+      const queue = getEffectiveQueue();
+      if (queue.length === 0) return;
+      if (!fromEnded) hapticImpact('light');
+      const curId = playingTrackIdRef.current;
+      if (curId) {
+        shuffleHistoryRef.current = [...shuffleHistoryRef.current.slice(-49), curId];
+      }
+      if (isShuffleRef.current && queue.length > 1) {
+        const preselected = nextShuffleIdRef.current;
+        const nextId =
+          preselected && preselected !== curId && queue.includes(preselected) && tracksByIdRef.current.has(preselected)
+            ? preselected
+            : pickNextShuffleId(curId ?? '', queue);
+        nextShuffleIdRef.current = null;
+        if (nextId) {
+          playTrackById(nextId, queue, fromEnded);
+          return;
+        }
+      }
+      const idx = curId ? queue.indexOf(curId) : -1;
+      const nextId = queue[(idx + 1) % queue.length];
+      playTrackById(nextId, queue, fromEnded);
+    },
+    [getEffectiveQueue, pickNextShuffleId, playTrackById],
+  );
 
   const handlePrev = useCallback(() => {
     const queue = getEffectiveQueue();
     if (queue.length === 0) return;
     hapticImpact('light');
-    // Restart current track if > 3 seconds in
     if (audioEngine.currentTime > 3) {
       audioEngine.seek(0);
       return;
@@ -304,13 +400,16 @@ export default function App() {
     handlePrevRef.current = handlePrev;
   }, [handlePrev]);
 
-  const handleSeek = useCallback((progress: number) => {
-    const dur = audioEngine.duration || totalDuration;
-    if (dur <= 0) return;
-    const t = Math.max(0, Math.min(1, progress)) * dur;
-    audioEngine.seek(t);
-    setCurrentTime(t);
-  }, [totalDuration]);
+  const handleSeek = useCallback(
+    (progress: number) => {
+      const dur = audioEngine.duration || totalDuration;
+      if (dur <= 0) return;
+      const t = Math.max(0, Math.min(1, progress)) * dur;
+      audioEngine.seek(t);
+      setCurrentTime(t);
+    },
+    [totalDuration],
+  );
 
   const handleVolumeChange = useCallback((v: number) => {
     if (v > 0) prevVolumeRef.current = v;
@@ -332,8 +431,14 @@ export default function App() {
 
   const handleToggleShuffle = useCallback(() => {
     hapticImpact('light');
-    setIsShuffle((v) => !v);
-  }, []);
+    setIsShuffle((prev) => {
+      const next = !prev;
+      isShuffleRef.current = next;
+      const curId = playingTrackIdRef.current;
+      if (curId) prewarmNext(curId, getEffectiveQueue());
+      return next;
+    });
+  }, [getEffectiveQueue, prewarmNext]);
 
   const handleToggleRepeat = useCallback(() => {
     hapticImpact('light');
@@ -370,7 +475,7 @@ export default function App() {
         audioEngine.seek(0);
         audioEngine.resume().catch(() => {});
       } else {
-        handleNextRef.current();
+        handleNextRef.current(true);
       }
     };
     audioEngine.onError = async (trackId, url) => {
@@ -378,9 +483,14 @@ export default function App() {
       const status = await probeStreamStatus(url);
       if (status === 401 && !retriedAuthIdsRef.current.has(trackId)) {
         retriedAuthIdsRef.current.add(trackId);
-        const ok = await refreshPlayerSession();
-        if (ok && playingTrackIdRef.current === trackId) {
-          playTrackByIdRef.current(trackId).catch(() => {});
+        if (getInitData()) {
+          const ok = await refreshPlayerSession();
+          if (ok && playingTrackIdRef.current === trackId) {
+            playTrackByIdRef.current(trackId).catch(() => {});
+            return;
+          }
+        } else {
+          setAuthRequired(true);
           return;
         }
       }
@@ -388,7 +498,7 @@ export default function App() {
         setTracks((prev) => prev.filter((t) => t.id !== trackId));
         setQueueIds((prev) => prev.filter((id) => id !== trackId));
         showToast('Трек недоступен и убран из списка');
-        setTimeout(() => handleNextRef.current(), 150);
+        setTimeout(() => handleNextRef.current(true), 150);
         return;
       }
       userWantsPlayRef.current = false;
@@ -400,7 +510,7 @@ export default function App() {
   }, [showToast]);
 
   // ------------------------------------------------------------------
-  // Media Session handlers & state sync
+  // Media Session action handlers & state sync
   // ------------------------------------------------------------------
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
@@ -418,7 +528,7 @@ export default function App() {
       userWantsPlayRef.current = false;
       audioEngine.pause();
     });
-    ms.setActionHandler('nexttrack', () => handleNextRef.current());
+    ms.setActionHandler('nexttrack', () => handleNextRef.current(false));
     ms.setActionHandler('previoustrack', () => handlePrevRef.current());
     ms.setActionHandler('seekto', (e) => {
       if (e.seekTime != null) {
@@ -449,7 +559,7 @@ export default function App() {
   // ------------------------------------------------------------------
   useEffect(() => {
     const bb = window.Telegram?.WebApp?.BackButton;
-    if (!bb) return;
+    if (!bb || !getInitData()) return;
     const hasLayer = Boolean(
       confirmState || playlistSheetTrack || isPlayerOpen || (activeTab === 'playlists' && selectedPlaylistId != null),
     );
@@ -471,7 +581,7 @@ export default function App() {
   }, [confirmState, playlistSheetTrack, isPlayerOpen, activeTab, selectedPlaylistId]);
 
   // ------------------------------------------------------------------
-  // Initial session bootstrap + library/playlists loading
+  // Initial session bootstrap (works in BOTH Telegram Mini App & PWA!)
   // ------------------------------------------------------------------
   useEffect(() => {
     const syncViewport = () => {
@@ -481,31 +591,34 @@ export default function App() {
 
     const loadAll = async (silent = false) => {
       const tg = window.Telegram?.WebApp;
-      if (tg) {
+      const initData = getInitData();
+      if (tg && initData) {
         tg.ready();
         tg.expand();
         syncViewport();
       }
-      const initData = getInitData();
-      if (!initData) {
-        setLoading(false);
-        return;
-      }
 
       if (!silent && tracksRef.current.length === 0) setLoading(true);
       try {
-        await refreshPlayerSession();
+        if (initData) {
+          await refreshPlayerSession();
+        }
         const [loadedTracks, loadedPlaylists] = await Promise.all([
           fetchTracks(),
           fetchPlaylists().catch(() => [] as Playlist[]),
         ]);
+        setAuthRequired(false);
         setTracks(loadedTracks);
         setPlaylists(loadedPlaylists);
         if (playingTrackIdRef.current && !loadedTracks.some((t) => t.id === playingTrackIdRef.current)) {
           setPlayingTrackId(null);
         }
-      } catch {
-        if (!silent) showToast('Не удалось загрузить библиотеку');
+      } catch (err) {
+        if (err instanceof AuthRequiredError) {
+          setAuthRequired(true);
+        } else if (!silent) {
+          showToast('Не удалось загрузить библиотеку');
+        }
       } finally {
         setLoading(false);
       }
@@ -537,6 +650,46 @@ export default function App() {
       window.removeEventListener('pageshow', tryResume);
     };
   }, [showToast]);
+
+  // ------------------------------------------------------------------
+  // PWA actions: Open in Browser (from Telegram) / Install PWA (in Chrome/Safari)
+  // ------------------------------------------------------------------
+  const handleOpenAsApp = useCallback(async () => {
+    if (openingPwa) return;
+    hapticImpact('light');
+    setOpeningPwa(true);
+    try {
+      const url = await createMagicLinkApi();
+      if (!url) {
+        showToast('Не удалось создать ссылку для входа');
+        return;
+      }
+      const tg = window.Telegram?.WebApp;
+      if (tg?.openLink) {
+        tg.openLink(url, { try_instant_view: false });
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    } finally {
+      setOpeningPwa(false);
+    }
+  }, [openingPwa, showToast]);
+
+  const handleInstallPwa = useCallback(async () => {
+    if (installPrompt) {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      if (choice.outcome === 'accepted') {
+        setInstallPrompt(null);
+      }
+      return;
+    }
+    if (isIosSafari()) {
+      showToast('В Safari нажми «Поделиться» → «На экран «Домой»»');
+    } else {
+      showToast('В меню браузера выбери «Установить приложение»');
+    }
+  }, [installPrompt, showToast]);
 
   // ------------------------------------------------------------------
   // Library, Favorites & Playlists mutations
@@ -714,37 +867,61 @@ export default function App() {
 
   const handleImportClick = useCallback(async () => {
     const tg = window.Telegram?.WebApp;
-    if (!getInitData()) {
-      showToast('Открой мини-приложение из Telegram');
-      return;
-    }
     try {
       const res = await startImportApi();
       if (!res.ok) {
         showToast(`Ошибка сервера (${res.status})`);
         return;
       }
-      tg?.close();
+      if (getInitData()) {
+        tg?.close();
+      } else {
+        showToast('Открой бота в Telegram — он ждёт твои аудиофайлы');
+      }
     } catch {
       showToast('Не удалось запустить импорт');
     }
   }, [showToast]);
 
+  const showInstallBtn = !isTelegram && !standalone && !authRequired && (Boolean(installPrompt) || isIosSafari());
+
   return (
     <div className="h-full flex flex-col bg-surface overflow-x-hidden">
       <header className="fixed top-0 w-full z-50 flex items-center justify-between px-4 h-16 bg-[#0d0d14]/95 border-b border-white/5">
-        <div className="w-10" />
+        <div className="w-10 flex items-center justify-start">
+          {isTelegram && (
+            <button
+              onClick={handleOpenAsApp}
+              disabled={openingPwa}
+              title="Открыть как отдельное приложение (PWA)"
+              className="w-8 h-8 rounded-full bg-primary/15 hover:bg-primary/30 active:scale-95 flex items-center justify-center transition-all disabled:opacity-50"
+            >
+              <Smartphone className="w-4 h-4 text-primary" />
+            </button>
+          )}
+          {showInstallBtn && (
+            <button
+              onClick={handleInstallPwa}
+              title="Установить на главный экран"
+              className="w-8 h-8 rounded-full bg-primary/20 hover:bg-primary/35 active:scale-95 flex items-center justify-center transition-all"
+            >
+              <Download className="w-4 h-4 text-primary" />
+            </button>
+          )}
+        </div>
         <div className="text-2xl font-black bg-gradient-to-r from-primary to-secondary-container bg-clip-text text-transparent tracking-tight">
           ZGRNK Music
         </div>
         <div className="w-10 flex justify-end">
-          <button
-            onClick={handleImportClick}
-            title="Добавить треки через бота"
-            className="w-8 h-8 rounded-full bg-primary/15 hover:bg-primary/30 active:scale-95 flex items-center justify-center transition-all"
-          >
-            <ListPlus className="w-4 h-4 text-primary" />
-          </button>
+          {!authRequired && (
+            <button
+              onClick={handleImportClick}
+              title="Добавить треки через бота"
+              className="w-8 h-8 rounded-full bg-primary/15 hover:bg-primary/30 active:scale-95 flex items-center justify-center transition-all"
+            >
+              <ListPlus className="w-4 h-4 text-primary" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -753,7 +930,27 @@ export default function App() {
           <p className="text-center text-on-surface-variant text-sm pt-8">Загружаем треки…</p>
         )}
 
-        {!loading && activeTab === 'playlists' && (
+        {!loading && authRequired && (
+          <div className="flex-1 flex items-center justify-center px-6">
+            <div className="w-full max-w-sm glass rounded-3xl p-6 flex flex-col items-center text-center gap-4">
+              <div className="w-14 h-14 rounded-2xl bg-primary/15 flex items-center justify-center">
+                <Smartphone className="w-7 h-7 text-primary" />
+              </div>
+              <h2 className="text-lg font-bold text-on-surface">Привяжи плеер через Telegram</h2>
+              <p className="text-sm text-on-surface-variant leading-relaxed">
+                Открой плеер в боте <b>@FvckCensxrship_bot</b> и нажми иконку телефона в левом верхнем углу — браузер войдёт автоматически.
+              </p>
+              <a
+                href="https://t.me/FvckCensxrship_bot"
+                className="w-full py-3 rounded-xl bg-primary text-on-primary font-semibold text-sm active:scale-95 transition-transform"
+              >
+                Открыть @FvckCensxrship_bot
+              </a>
+            </div>
+          </div>
+        )}
+
+        {!loading && !authRequired && activeTab === 'playlists' && (
           <PlaylistsView
             playlists={playlists}
             tracksById={tracksById}
@@ -770,7 +967,7 @@ export default function App() {
           />
         )}
 
-        {!loading && activeTab !== 'playlists' && (
+        {!loading && !authRequired && activeTab !== 'playlists' && (
           <>
             {tracks.length === 0 ? (
               <div className="flex flex-col items-center gap-4 pt-24 text-on-surface-variant">
@@ -787,6 +984,20 @@ export default function App() {
               </div>
             ) : (
               <>
+                {showInstallBtn && (
+                  <div className="mx-4 mb-2 max-w-2xl md:mx-auto w-[calc(100%-2rem)] flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-primary/12 border border-primary/25 shrink-0">
+                    <span className="text-xs text-on-surface leading-snug">
+                      Установи <b>ZGRNK Music</b> на экран — заработает системный плеер и фон
+                    </span>
+                    <button
+                      onClick={handleInstallPwa}
+                      className="px-3 py-1.5 rounded-lg bg-primary text-on-primary text-xs font-bold shrink-0 active:scale-95 transition-transform"
+                    >
+                      Установить
+                    </button>
+                  </div>
+                )}
+
                 <div className="relative mb-2 mx-4 max-w-2xl md:mx-auto flex-shrink-0 w-[calc(100%-2rem)]">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-on-surface-variant pointer-events-none" />
                   <input
@@ -836,7 +1047,7 @@ export default function App() {
         )}
       </main>
 
-      {!isPlayerOpen && currentTrack && (
+      {!authRequired && !isPlayerOpen && currentTrack && (
         <PlayerBar
           track={currentTrack}
           isPlaying={isPlaying}
@@ -844,7 +1055,7 @@ export default function App() {
           totalDuration={totalDuration}
           onTogglePlay={togglePlay}
           onPrev={handlePrev}
-          onNext={handleNext}
+          onNext={() => handleNext(false)}
           onSeek={handleSeek}
           onOpenPlayer={() => setIsPlayerOpen(true)}
           buffering={buffering}
@@ -854,14 +1065,16 @@ export default function App() {
         />
       )}
 
-      <BottomNav
-        activeTab={activeTab}
-        onTabChange={(tab) => {
-          setActiveTab(tab);
-          if (tab !== 'playlists') setSelectedPlaylistId(null);
-        }}
-        favoritesCount={favoriteTracks.length}
-      />
+      {!authRequired && (
+        <BottomNav
+          activeTab={activeTab}
+          onTabChange={(tab) => {
+            setActiveTab(tab);
+            if (tab !== 'playlists') setSelectedPlaylistId(null);
+          }}
+          favoritesCount={favoriteTracks.length}
+        />
+      )}
 
       <AnimatePresence>
         {isPlayerOpen && currentTrack && (
@@ -872,7 +1085,7 @@ export default function App() {
             totalDuration={totalDuration}
             onTogglePlay={togglePlay}
             onPrev={handlePrev}
-            onNext={handleNext}
+            onNext={() => handleNext(false)}
             onSeek={handleSeek}
             onClose={() => setIsPlayerOpen(false)}
             onRequestDelete={requestDeleteTrack}
@@ -935,7 +1148,7 @@ export default function App() {
       )}
 
       {toastMsg && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[140] px-4 py-2 rounded-full bg-surface-container-highest/95 border border-white/10 text-xs font-semibold text-on-surface shadow-xl pointer-events-none">
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[140] px-4 py-2 rounded-full bg-surface-container-highest/95 border border-white/10 text-xs font-semibold text-on-surface shadow-xl pointer-events-none text-center max-w-[90vw]">
           {toastMsg}
         </div>
       )}

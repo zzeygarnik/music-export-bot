@@ -27,6 +27,10 @@ DASH_SESSION_TTL = 86400 * 30
 PLAYER_SESSION_COOKIE = "player_session"
 PLAYER_SESSION_PREFIX = "player:sess:"
 PLAYER_SESSION_TTL = 86400
+PWA_SESSION_TTL = 86400 * 90
+
+PLAYER_MAGIC_PREFIX = "player:magic:"
+PLAYER_MAGIC_TTL = 180
 
 SPOTIFY_OAUTH_PREFIX = "spotify_oauth:"
 SPOTIFY_OAUTH_TTL = 600
@@ -201,10 +205,17 @@ def validate_tg_init_data(
         return None
 
 
-async def create_player_session(redis, user_id: int, *, ttl: int = PLAYER_SESSION_TTL) -> str:
-    """Create a random Mini App session token in Redis bound to user_id."""
+async def create_player_session(
+    redis,
+    user_id: int,
+    *,
+    ttl: int = PLAYER_SESSION_TTL,
+    pwa: bool = False,
+) -> str:
+    """Create a random Mini App / PWA session token in Redis bound to user_id."""
     sid = secrets.token_urlsafe(32)
-    await redis.set(f"{PLAYER_SESSION_PREFIX}{sid}", str(user_id), ex=ttl)
+    value = f"{user_id}:pwa" if pwa else str(user_id)
+    await redis.set(f"{PLAYER_SESSION_PREFIX}{sid}", value, ex=ttl)
     return sid
 
 
@@ -212,10 +223,47 @@ async def resolve_player_session(redis, sid: str) -> int | None:
     if not redis or not sid or len(sid) < 20:
         return None
     try:
-        raw = await redis.get(f"{PLAYER_SESSION_PREFIX}{sid}")
-        return int(raw) if raw and str(raw).isdigit() else None
+        key = f"{PLAYER_SESSION_PREFIX}{sid}"
+        raw = await redis.get(key)
+        if not raw:
+            return None
+        s = str(raw)
+        uid_part, _, mode = s.partition(":")
+        if not uid_part.isdigit():
+            return None
+        if mode == "pwa" and hasattr(redis, "expire"):
+            try:
+                await redis.expire(key, PWA_SESSION_TTL)
+            except Exception:
+                pass
+        return int(uid_part)
     except Exception as exc:
         log.warning("resolve_player_session failed: %s", exc)
+        return None
+
+
+async def create_player_magic_token(redis, user_id: int, *, ttl: int = PLAYER_MAGIC_TTL) -> str:
+    """Create a single-use short-lived token to sign into the standalone PWA browser."""
+    token = secrets.token_urlsafe(32)
+    await redis.set(f"{PLAYER_MAGIC_PREFIX}{token}", str(user_id), ex=ttl)
+    return token
+
+
+async def consume_player_magic_token(redis, token: str) -> int | None:
+    """Atomically consume a single-use PWA magic token. Returns user_id or None."""
+    if not redis or not token or len(token) < 20:
+        return None
+    key = f"{PLAYER_MAGIC_PREFIX}{token}"
+    try:
+        if hasattr(redis, "getdel"):
+            raw = await redis.getdel(key)
+        else:
+            raw = await redis.get(key)
+            if raw is not None:
+                await redis.delete(key)
+        return int(raw) if raw and str(raw).isdigit() else None
+    except Exception as exc:
+        log.warning("consume_player_magic_token failed: %s", exc)
         return None
 
 

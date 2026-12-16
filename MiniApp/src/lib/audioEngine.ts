@@ -1,10 +1,10 @@
 /**
- * Streaming HTML5 <audio> engine for Telegram Mini App.
+ * Streaming HTML5 <audio> engine for Telegram Mini App & standalone PWA.
  *
- * Uses a single reusable HTMLAudioElement so iOS/Android background audio focus
- * stays unlocked across track changes, streams progressively via HTTP 206 Range
- * (zero full-file PCM RAM decoding), and pre-warms the next track by trackId
- * using an AbortController-cancellable Range request.
+ * Uses a single reusable HTMLAudioElement so Android/iOS background audio focus
+ * stays unlocked across track changes, avoids releasing focus between consecutive
+ * tracks on lockscreen (`fromEnded`), retries transient background play failures,
+ * and pre-warms the next track (sequential or shuffle) by trackId.
  */
 class StreamingAudioEngine {
   private audio: HTMLAudioElement;
@@ -14,6 +14,7 @@ class StreamingAudioEngine {
   private prewarmCtrl: AbortController | null = null;
   private warmedIds = new Set<string>();
   private lastPosSync = 0;
+  private transitioning = false;
 
   onTimeUpdate: ((currentTime: number, duration: number) => void) | null = null;
   onPlayStateChange: ((playing: boolean) => void) | null = null;
@@ -58,6 +59,7 @@ class StreamingAudioEngine {
     });
 
     this.audio.addEventListener('playing', () => {
+      this.transitioning = false;
       this.onBufferingChange?.(false);
       this.onPlayStateChange?.(true);
       this.syncMediaSessionPosition();
@@ -68,19 +70,21 @@ class StreamingAudioEngine {
     });
 
     this.audio.addEventListener('pause', () => {
+      if (this.transitioning) return;
       this.onBufferingChange?.(false);
       this.onPlayStateChange?.(false);
       this.syncMediaSessionPosition();
     });
 
     this.audio.addEventListener('ended', () => {
-      this.onBufferingChange?.(false);
-      this.onPlayStateChange?.(false);
+      // Keep UI/MediaSession alive across immediate next-track transition on lockscreen
+      this.transitioning = true;
       this.onEnded?.();
     });
 
     this.audio.addEventListener('error', () => {
       if (!this.currentUrl || !this.currentTrackId) return;
+      if (this.transitioning) return;
       this.onBufferingChange?.(false);
       this.onPlayStateChange?.(false);
       this.onError?.(this.currentTrackId, this.currentUrl);
@@ -108,37 +112,62 @@ class StreamingAudioEngine {
     return Number.isFinite(d) && d > 0 ? d : 0;
   }
 
-  async playTrack(trackId: string, url: string): Promise<boolean> {
+  async playTrack(
+    trackId: string,
+    url: string,
+    opts: { fromEnded?: boolean } = {},
+  ): Promise<boolean> {
     const reqId = ++this.loadId;
     this.cancelPrewarm();
     this.currentTrackId = trackId;
     this.currentUrl = url;
+    this.transitioning = true;
     this.onBufferingChange?.(true);
 
-    this.audio.pause();
-    this.audio.src = url;
-    this.audio.load();
-
-    try {
-      await this.audio.play();
-      if (this.loadId !== reqId) return false;
-      this.onBufferingChange?.(false);
-      this.onPlayStateChange?.(true);
-      this.syncMediaSessionPosition();
-      return true;
-    } catch (err) {
-      if (this.loadId !== reqId) return false;
-      const name = err instanceof DOMException ? err.name : '';
-      if (name === 'AbortError') return false;
-      this.onBufferingChange?.(false);
-      this.onPlayStateChange?.(false);
-      throw err;
+    // Avoid calling pause() during automatic ended->next transition so Android
+    // never releases audio focus between tracks while the screen is locked.
+    if (!opts.fromEnded) {
+      this.audio.pause();
     }
+
+    const maxAttempts = opts.fromEnded ? 3 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.loadId !== reqId) return false;
+      this.audio.src = url;
+      this.audio.load();
+      try {
+        await this.audio.play();
+        if (this.loadId !== reqId) return false;
+        this.transitioning = false;
+        this.onBufferingChange?.(false);
+        this.onPlayStateChange?.(true);
+        this.syncMediaSessionPosition();
+        return true;
+      } catch (err) {
+        if (this.loadId !== reqId) return false;
+        const name = err instanceof DOMException ? err.name : '';
+        if (name === 'AbortError') {
+          this.transitioning = false;
+          return false;
+        }
+        if (name !== 'NotAllowedError' && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 600 * attempt));
+          continue;
+        }
+        this.transitioning = false;
+        this.onBufferingChange?.(false);
+        this.onPlayStateChange?.(false);
+        this.onError?.(trackId, url);
+        throw err;
+      }
+    }
+    this.transitioning = false;
+    return false;
   }
 
   pause(): void {
-    // Bump loadId so any pending playTrack promise stops cleanly instead of resuming after pause.
     this.loadId++;
+    this.transitioning = false;
     this.audio.pause();
     this.onBufferingChange?.(false);
     this.onPlayStateChange?.(false);
@@ -147,6 +176,7 @@ class StreamingAudioEngine {
   async resume(): Promise<boolean> {
     if (!this.currentUrl) return false;
     const reqId = ++this.loadId;
+    this.transitioning = false;
     try {
       await this.audio.play();
       if (this.loadId !== reqId) return false;
@@ -183,6 +213,7 @@ class StreamingAudioEngine {
 
   stop(): void {
     this.loadId++;
+    this.transitioning = false;
     this.cancelPrewarm();
     this.currentTrackId = null;
     this.currentUrl = '';

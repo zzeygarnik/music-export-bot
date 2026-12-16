@@ -305,6 +305,45 @@ class Stage3PlayerHttpTests(unittest.IsolatedAsyncioTestCase):
                 r_del = await self.client.delete("/api/player/playlists/5", headers=headers)
                 self.assertEqual(r_del.status, 200)
 
+    async def test_pwa_magic_link_single_use_and_pwa_assets(self) -> None:
+        init_a = make_init_data(101, auth_date=int(time.time()))
+
+        with patch.object(db, "is_banned", AsyncMock(return_value=False)), \
+             patch.object(db, "get_user_track_history", AsyncMock(return_value=[{"file_id": "f_pwa"}])):
+            # Issue single-use magic URL from authenticated Mini App session
+            r_magic = await self.client.post("/api/player/magic", headers={"X-Tg-Init-Data": init_a})
+            self.assertEqual(r_magic.status, 200)
+            payload = await r_magic.json()
+            self.assertTrue(payload["ok"])
+            self.assertIn("/player/auth?token=", payload["url"])
+            token = payload["url"].split("token=", 1)[1]
+
+            # Redeem once -> 302 to /player/ with 90-day HttpOnly player_session cookie
+            r_auth = await self.client.get(
+                f"/player/auth?token={token}",
+                allow_redirects=False,
+            )
+            self.assertEqual(r_auth.status, 302)
+            self.assertEqual(r_auth.headers.get("Location"), "/player/")
+            self.assertEqual(r_auth.headers.get("Referrer-Policy"), "no-referrer")
+            cookie = r_auth.cookies.get("player_session")
+            self.assertIsNotNone(cookie)
+            self.assertTrue(cookie["httponly"])
+            self.assertEqual(int(cookie["max-age"]), security.PWA_SESSION_TTL)
+
+            # Replay same magic token -> 400 expired
+            r_replay = await self.client.get(f"/player/auth?token={token}", allow_redirects=False)
+            self.assertEqual(r_replay.status, 400)
+
+            # Issued PWA cookie authenticates /api/player/tracks without X-Tg-Init-Data
+            r_tracks = await self.client.get("/api/player/tracks", cookies={"player_session": cookie.value})
+            self.assertEqual(r_tracks.status, 200)
+            self.assertEqual(await r_tracks.json(), [{"file_id": "f_pwa"}])
+
+        # Icon traversal is blocked
+        r_trav = await self.client.get("/player/icons/..%2findex.html")
+        self.assertEqual(r_trav.status, 404)
+
 
 if __name__ == "__main__":
     unittest.main()
