@@ -336,22 +336,23 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
     file_path = tg_file.file_path or ""
     if file_path and not file_path.startswith("/"):
         _abs = f"/var/lib/telegram-bot-api/{settings.BOT_TOKEN}/{file_path}"
-        _exists = os.path.exists(_abs)
-        if not _exists:
-            _deadline = asyncio.get_running_loop().time() + 30.0
-            while asyncio.get_running_loop().time() < _deadline:
-                await asyncio.sleep(0.5)
-                if os.path.exists(_abs) and os.access(_abs, os.R_OK):
-                    _exists = True
-                    break
-        if _exists:
+        if os.path.exists(_abs):
             file_path = _abs
+        else:
+            _deadline = asyncio.get_running_loop().time() + 15.0
+            while asyncio.get_running_loop().time() < _deadline:
+                await asyncio.sleep(0.25)
+                if os.path.exists(_abs):
+                    file_path = _abs
+                    break
 
     _rel_path = file_path
     if file_path.startswith("/"):
         _token_prefix = f"/var/lib/telegram-bot-api/{settings.BOT_TOKEN}/"
         if file_path.startswith(_token_prefix):
             _rel_path = file_path[len(_token_prefix):]
+        if os.path.exists(file_path) and not os.access(file_path, os.R_OK):
+            log.warning("player stream local file not readable by uid=%d gids=%s: %s", os.getuid(), os.getgroups(), file_path)
 
     if file_path.startswith("/") and os.path.exists(file_path) and os.access(file_path, os.R_OK):
         if not is_head:
@@ -496,13 +497,20 @@ async def _api_player_thumb(request: aiohttp_web.Request) -> aiohttp_web.Respons
         return aiohttp_web.Response(status=404)
 
     file_path = tg_file.file_path or ""
-    if file_path.startswith("/") and os.path.exists(file_path) and os.access(file_path, os.R_OK):
-        async with aiofiles.open(file_path, "rb") as f:
-            data = await f.read()
-        return aiohttp_web.Response(
-            body=data, content_type="image/jpeg",
-            headers={"Cache-Control": "private, max-age=86400"},
-        )
+    if file_path and not file_path.startswith("/"):
+        _abs_th = f"/var/lib/telegram-bot-api/{settings.BOT_TOKEN}/{file_path}"
+        if os.path.exists(_abs_th):
+            file_path = _abs_th
+    if file_path.startswith("/") and os.path.exists(file_path):
+        if not os.access(file_path, os.R_OK):
+            log.warning("player thumb local file not readable by uid=%d gids=%s: %s", os.getuid(), os.getgroups(), file_path)
+        else:
+            async with aiofiles.open(file_path, "rb") as f:
+                data = await f.read()
+            return aiohttp_web.Response(
+                body=data, content_type="image/jpeg",
+                headers={"Cache-Control": "private, max-age=86400"},
+            )
     if settings.LOCAL_API_URL and file_path:
         local_url = f"{settings.LOCAL_API_URL}/file/bot{settings.BOT_TOKEN}/{file_path}"
         try:

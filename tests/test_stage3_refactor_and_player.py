@@ -186,6 +186,9 @@ class Stage3UnitTests(unittest.IsolatedAsyncioTestCase):
         dash_html = (PROJECT_ROOT / "dashboard_web/index.html").read_text(encoding="utf-8")
         self.assertNotIn("var(--bdr)", dash_html)
 
+        dockerfile = (PROJECT_ROOT / "Dockerfile.prod").read_text(encoding="utf-8")
+        self.assertIn("getent group 101", dockerfile)
+
         miniapp_src = PROJECT_ROOT / "MiniApp/src"
         for f in miniapp_src.rglob("*.ts*"):
             txt = f.read_text(encoding="utf-8")

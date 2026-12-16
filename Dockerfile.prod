@@ -32,6 +32,8 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8889/health', timeout=8)" 2>/dev/null || exit 1
 
 RUN groupadd -r botuser && useradd -r -g botuser botuser \
+    && (getent group 101 >/dev/null || groupadd -g 101 tgapi) \
+    && usermod -aG "$(getent group 101 | cut -d: -f1)" botuser \
     && mkdir -p /app/miniapp_dist/covers \
     && touch /app/sc_cookies.txt /app/yt_cookies.txt \
     && chown -R botuser:botuser /app
