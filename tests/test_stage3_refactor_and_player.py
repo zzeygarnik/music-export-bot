@@ -189,6 +189,9 @@ class Stage3UnitTests(unittest.IsolatedAsyncioTestCase):
         dockerfile = (PROJECT_ROOT / "Dockerfile.prod").read_text(encoding="utf-8")
         self.assertIn("getent group 101", dockerfile)
 
+        main_src = (PROJECT_ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn('TCPSite(runner, "127.0.0.1"', main_src)
+
         miniapp_src = PROJECT_ROOT / "MiniApp/src"
         for f in miniapp_src.rglob("*.ts*"):
             txt = f.read_text(encoding="utf-8")
@@ -343,6 +346,29 @@ class Stage3PlayerHttpTests(unittest.IsolatedAsyncioTestCase):
         # Icon traversal is blocked
         r_trav = await self.client.get("/player/icons/..%2findex.html")
         self.assertEqual(r_trav.status, 404)
+
+    async def test_failed_dashboard_login_alerts_admin_with_escaped_fields(self) -> None:
+        import asyncio
+        security.login_limiter.clear()
+        self.bot.send_message = AsyncMock()
+        origin = f"http://{self.server.host}:{self.server.port}"
+        r = await self.client.post(
+            "/dashboard/login",
+            data={"token": "wrong-token"},
+            headers={
+                "Origin": origin,
+                "X-Forwarded-For": "203.0.113.55",
+                "User-Agent": "<script>evil</script>",
+            },
+            allow_redirects=False,
+        )
+        self.assertEqual(r.status, 302)
+        await asyncio.sleep(0.05)
+        self.bot.send_message.assert_awaited_once()
+        sent_text = self.bot.send_message.call_args.args[1]
+        self.assertIn("203.0.113.55", sent_text)
+        self.assertIn("&lt;script&gt;evil&lt;/script&gt;", sent_text)
+        self.assertNotIn("<script>", sent_text)
 
 
 if __name__ == "__main__":

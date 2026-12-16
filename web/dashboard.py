@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ from bot.handlers.common import _pending_spotify_codes
 from bot.tracker import set_active_msg
 from config import settings
 from utils import db
+from web.background import _spawn_bg_task
 from web.security import (
     DASH_SESSION_COOKIE,
     DASH_SESSION_TTL,
@@ -313,6 +315,35 @@ async def _dashboard_login_get(request: aiohttp_web.Request) -> aiohttp_web.Resp
     return aiohttp_web.Response(text=_LOGIN_PAGE_HTML, content_type="text/html")
 
 
+async def _notify_failed_dashboard_login(
+    bot: Bot | None,
+    ip: str,
+    user_agent: str,
+    *,
+    blocked: bool,
+    wait: int,
+) -> None:
+    if not bot or not settings.ADMIN_ID:
+        return
+    status_line = (
+        f"🚫 IP заблокирован на <b>{wait} сек</b> (превышен лимит попыток)."
+        if blocked
+        else "Неверный токен доступа."
+    )
+    safe_ip = html.escape(ip[:64])
+    safe_ua = html.escape((user_agent or "—")[:180])
+    text = (
+        "⚠️ <b>Неудачный вход в админку (/dashboard)</b>\n\n"
+        f"IP: <code>{safe_ip}</code>\n"
+        f"UA: <code>{safe_ua}</code>\n"
+        f"{status_line}"
+    )
+    try:
+        await bot.send_message(settings.ADMIN_ID, text, parse_mode="HTML")
+    except Exception as exc:
+        log.warning("Failed to send dashboard login alert: %s", exc)
+
+
 async def _dashboard_login_post(request: aiohttp_web.Request) -> aiohttp_web.Response:
     if not check_csrf(request):
         return aiohttp_web.Response(status=403, text="CSRF check failed")
@@ -344,6 +375,16 @@ async def _dashboard_login_post(request: aiohttp_web.Request) -> aiohttp_web.Res
         raise response
     login_limiter.record(ip)
     blocked, wait = login_limiter.is_limited(ip)
+    log.warning("Dashboard login failed ip=%s blocked=%s", ip, blocked)
+    _spawn_bg_task(
+        _notify_failed_dashboard_login(
+            request.app.get("bot"),
+            ip,
+            request.headers.get("User-Agent", ""),
+            blocked=blocked,
+            wait=wait,
+        )
+    )
     if blocked:
         return aiohttp_web.Response(
             text=_RATE_LIMIT_HTML.format(seconds=wait),

@@ -242,9 +242,9 @@ async def main() -> None:
 
         runner = aiohttp_web.AppRunner(web_app)
         await runner.setup()
-        site = aiohttp_web.TCPSite(runner, "0.0.0.0", settings.SPOTIFY_CALLBACK_PORT)
+        site = aiohttp_web.TCPSite(runner, "127.0.0.1", settings.SPOTIFY_CALLBACK_PORT)
         await site.start()
-        log.info("HTTP server started on port %d", settings.SPOTIFY_CALLBACK_PORT)
+        log.info("HTTP server started on 127.0.0.1:%d", settings.SPOTIFY_CALLBACK_PORT)
 
     await detect_and_store_server_ip()
     if db._pool:
