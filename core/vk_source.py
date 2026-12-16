@@ -7,7 +7,7 @@ Usage:
 import asyncio
 import logging
 import os
-import time
+import uuid
 from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
@@ -66,21 +66,42 @@ def _search_sync(query: str, count: int) -> list[VKTrack]:
 def _download_sync(url: str, user_id: int) -> tuple[str, dict]:
     """Download VK audio URL to /tmp, return (path, meta)."""
     import urllib.request
-    ts = int(time.time())
-    path = f"/tmp/vk_{user_id}_{ts}.mp3"
+    path = f"/tmp/vk_{user_id}_{uuid.uuid4().hex[:12]}.mp3"
     headers = {
         "User-Agent": "VKAndroidApp/5.52-4543 (Android 5.1.1; SDK 22; x86_64; unknown Android SDK built for x86_64; en; 320x240)",
         "Accept": "*/*",
     }
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        with open(path, "wb") as f:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            with open(path, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+    except Exception:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+        raise
     return path, {}
+
+
+def _write_vk_tags_sync(path: str, artist: str, title: str) -> None:
+    try:
+        import mutagen
+        audio = mutagen.File(path, easy=True)
+        if audio is not None:
+            if title:
+                audio["title"] = title
+            if artist:
+                audio["artist"] = artist
+            audio.save()
+    except Exception:
+        pass
 
 
 async def search(query: str, count: int = 5) -> list[VKTrack]:
@@ -92,20 +113,7 @@ async def download_track(track: VKTrack, user_id: int) -> tuple[str, dict]:
     """Download VKTrack to /tmp. Returns (file_path, meta_dict)."""
     path, _ = await asyncio.to_thread(_download_sync, track.url, user_id)
     meta = {"artist": track.artist, "title": track.title, "duration": track.duration}
-
-    # Write ID3 tags
-    try:
-        import mutagen
-        audio = mutagen.File(path, easy=True)
-        if audio is not None:
-            if track.title:
-                audio["title"] = track.title
-            if track.artist:
-                audio["artist"] = track.artist
-            audio.save()
-    except Exception:
-        pass
-
+    await asyncio.to_thread(_write_vk_tags_sync, path, track.artist, track.title)
     return path, meta
 
 

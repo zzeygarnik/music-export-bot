@@ -2,9 +2,9 @@
 import json
 import logging
 import os
+import signal
 import time
 from urllib.parse import urlparse
-from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
 from aiohttp import web as aiohttp_web
@@ -22,6 +22,28 @@ from bot.handlers.common import _pending_spotify_codes, detect_and_store_server_
 from bot.tracker import set_active_msg
 from bot.middleware import BanMiddleware, ThrottlingMiddleware, StaleButtonMiddleware, CallbackAnswerMiddleware, DeduplicateUpdateMiddleware
 from utils import db
+from web.security import (
+    DASH_SESSION_COOKIE,
+    DASH_SESSION_TTL,
+    PLAYER_SESSION_COOKIE,
+    PLAYER_SESSION_TTL,
+    authenticate_player_request,
+    check_csrf,
+    check_dashboard_auth,
+    consume_spotify_oauth_state,
+    create_dashboard_session,
+    create_player_session,
+    get_client_ip,
+    is_https_request,
+    is_safe_proxy_url,
+    login_limiter,
+    mask_proxy_url,
+    resolve_asset_path,
+    revoke_dashboard_session,
+    security_headers_middleware,
+    validate_tg_init_data,
+    verify_dashboard_token,
+)
 
 log = logging.getLogger(__name__)
 
@@ -105,95 +127,44 @@ _RATE_LIMIT_HTML = """\
 </body>
 </html>"""
 
-_login_attempts: dict[str, list[float]] = defaultdict(list)
-_RATE_LIMIT_MAX = 5
-_RATE_LIMIT_WINDOW = 600  # seconds
-
-_PLAYER_RL: dict = {}
-_PLAYER_RL_MAX = 60   # requests per window per user
-_PLAYER_RL_WIN = 60   # seconds
-
-def _check_player_rl(user_id: int) -> bool:
-    """Returns True if player rate limit exceeded."""
-    import time as _t
-    now = _t.time()
-    reqs = [x for x in _PLAYER_RL.get(user_id, []) if now - x < _PLAYER_RL_WIN]
-    _PLAYER_RL[user_id] = reqs
-    if len(reqs) >= _PLAYER_RL_MAX:
-        return True
-    _PLAYER_RL[user_id].append(now)
-    return False
 _startup_time: float = 0.0
+_bg_tasks: set[asyncio.Task] = set()
+_minio_uploading: set[str] = set()
 
 
-def _get_client_ip(request: aiohttp_web.Request) -> str:
-    fwd = request.headers.get("X-Forwarded-For", "")
-    return fwd.split(",")[0].strip() if fwd else (request.remote or "unknown")
+def _spawn_bg_task(coro) -> asyncio.Task:
+    """Create a tracked background task so CPython never GCs it and shutdown can cancel it."""
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
 
 
-def _check_rate_limit(ip: str) -> tuple[bool, int]:
-    """Returns (is_blocked, seconds_until_unblocked)."""
-    now = time.time()
-    attempts = [t for t in _login_attempts[ip] if now - t < _RATE_LIMIT_WINDOW]
-    _login_attempts[ip] = attempts
-    if len(attempts) >= _RATE_LIMIT_MAX:
-        wait = int(_RATE_LIMIT_WINDOW - (now - min(attempts))) + 1
-        return True, wait
-    return False, 0
-
-
-def _record_login_attempt(ip: str) -> None:
-    _login_attempts[ip].append(time.time())
-
-
-def _check_auth(request: aiohttp_web.Request) -> bool:
-    token = settings.DASHBOARD_TOKEN
-    if not token:
-        return False
-    return request.cookies.get("dashboard_auth", "") == token
-
-
-def _check_csrf(request: aiohttp_web.Request) -> bool:
-    """Origin/Referer check for mutating requests (defense-in-depth on top of SameSite=Strict)."""
-    import ipaddress
-    # When request arrives from a local reverse proxy (nginx on same host),
-    # SameSite=Strict cookie is the CSRF guard — no Origin check needed
-    try:
-        if ipaddress.ip_address(request.remote or "").is_loopback:
-            return True
-    except ValueError:
-        pass
-    origin = request.headers.get("Origin") or request.headers.get("Referer", "")
-    if not origin:
-        return True  # same-host direct requests have no Origin
-    if request.host in origin:
-        return True
-    # Accept when behind a reverse proxy that passes X-Forwarded-Host
-    forwarded = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
-    if forwarded and forwarded in origin:
-        return True
-    # Fallback: compare hostname only (ignores port mismatch)
-    try:
-        from urllib.parse import urlparse
-        origin_host = urlparse(origin).hostname or ""
-        req_host = request.host.split(":")[0]
-        if origin_host and req_host and origin_host == req_host:
-            return True
-    except Exception:
-        pass
-    return False
+_get_client_ip = get_client_ip
+_check_csrf = check_csrf
+_mask_proxy_url = mask_proxy_url
+_validate_tg_init_data = validate_tg_init_data
 
 
 async def _dashboard_handler(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         raise aiohttp_web.HTTPFound("/dashboard/login")
     html_path = os.path.join(_DASHBOARD_DIR, "index.html")
     try:
-        with open(html_path, "r", encoding="utf-8") as f:
-            content = f.read()
+        content = await asyncio.to_thread(_read_text_file, html_path)
     except FileNotFoundError:
         return aiohttp_web.Response(text="Dashboard HTML not found", status=404)
     return aiohttp_web.Response(text=content, content_type="text/html")
+
+
+def _read_text_file(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def _read_bytes_file(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
 
 
 _LOGIN_PAGE_HTML = """\
@@ -349,14 +320,16 @@ document.addEventListener('DOMContentLoaded', function() {
 
 
 async def _dashboard_login_get(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if _check_auth(request):
+    if await check_dashboard_auth(request):
         raise aiohttp_web.HTTPFound("/dashboard")
     return aiohttp_web.Response(text=_LOGIN_PAGE_HTML, content_type="text/html")
 
 
 async def _dashboard_login_post(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    ip = _get_client_ip(request)
-    blocked, wait = _check_rate_limit(ip)
+    if not check_csrf(request):
+        return aiohttp_web.Response(status=403, text="CSRF check failed")
+    ip = get_client_ip(request)
+    blocked, wait = login_limiter.is_limited(ip)
     if blocked:
         return aiohttp_web.Response(
             text=_RATE_LIMIT_HTML.format(seconds=wait),
@@ -364,16 +337,24 @@ async def _dashboard_login_post(request: aiohttp_web.Request) -> aiohttp_web.Res
             status=429,
         )
     data = await request.post()
-    token = data.get("token", "")
-    if token and token == settings.DASHBOARD_TOKEN:
+    token = str(data.get("token", ""))
+    if verify_dashboard_token(token):
+        redis = request.app.get("redis")
+        if redis is None:
+            return aiohttp_web.Response(status=503, text="Session storage unavailable")
+        sid = await create_dashboard_session(redis)
         response = aiohttp_web.HTTPFound("/dashboard")
         response.set_cookie(
-            "dashboard_auth", token,
-            max_age=86400 * 30, httponly=True, samesite="Strict",
+            DASH_SESSION_COOKIE, sid,
+            max_age=DASH_SESSION_TTL,
+            httponly=True,
+            samesite="Strict",
+            secure=is_https_request(request),
+            path="/",
         )
-        return response
-    _record_login_attempt(ip)
-    blocked, wait = _check_rate_limit(ip)
+        raise response
+    login_limiter.record(ip)
+    blocked, wait = login_limiter.is_limited(ip)
     if blocked:
         return aiohttp_web.Response(
             text=_RATE_LIMIT_HTML.format(seconds=wait),
@@ -384,14 +365,19 @@ async def _dashboard_login_post(request: aiohttp_web.Request) -> aiohttp_web.Res
 
 
 async def _dashboard_logout(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    response = aiohttp_web.HTTPFound("/dashboard")
-    response.del_cookie("dashboard_auth")
+    if not check_csrf(request):
+        return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
+    await revoke_dashboard_session(request)
+    response = aiohttp_web.Response(text='{"ok":true}', content_type="application/json")
+    response.del_cookie(DASH_SESSION_COOKIE, path="/")
     return response
 
 
 async def _ws_handler(request: aiohttp_web.Request) -> aiohttp_web.WebSocketResponse:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
+    if not check_csrf(request):
+        return aiohttp_web.Response(status=403)
     ws = aiohttp_web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
     from core import sc_downloader as _scd
@@ -399,9 +385,11 @@ async def _ws_handler(request: aiohttp_web.Request) -> aiohttp_web.WebSocketResp
         while not ws.closed:
             s = await db.get_dashboard_stats()
             b = await db.get_batch_live_data()
+            sc_raw = _scd.get_active_proxy() or ""
+            yt_raw = _scd.get_yt_active_proxy() or ""
             p = {
-                "sc": _scd.get_active_proxy() or None,
-                "yt": _scd.get_yt_active_proxy() or None,
+                "sc": mask_proxy_url(sc_raw) if sc_raw else None,
+                "yt": mask_proxy_url(yt_raw) if yt_raw else None,
             }
             try:
                 await ws.send_json({"stats": s, "batch": b, "proxies": p})
@@ -415,21 +403,21 @@ async def _ws_handler(request: aiohttp_web.Request) -> aiohttp_web.WebSocketResp
 
 
 async def _api_stats(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     data = await db.get_dashboard_stats()
     return aiohttp_web.Response(text=json.dumps(data), content_type="application/json")
 
 
 async def _api_cache(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     data = await db.get_cache_stats()
     return aiohttp_web.Response(text=json.dumps(data, default=str), content_type="application/json")
 
 
 async def _api_events(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     try:
         limit  = min(int(request.query.get("limit", 50)), 200)
@@ -443,11 +431,11 @@ async def _api_events(request: aiohttp_web.Request) -> aiohttp_web.Response:
 
 
 async def _api_chart(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     source = request.query.get("source", "sc")
     try:
-        days = min(int(request.query.get("days", 7)), 30)
+        days = max(1, min(int(request.query.get("days", 7)), 30))
     except ValueError:
         days = 7
     data = await db.get_chart_data(source, days)
@@ -459,21 +447,21 @@ async def _health(request: aiohttp_web.Request) -> aiohttp_web.Response:
 
 
 async def _api_batch_live(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     data = await db.get_batch_live_data()
     return aiohttp_web.Response(text=json.dumps(data), content_type="application/json")
 
 
 async def _api_users(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     data = await db.get_users_dashboard()
     return aiohttp_web.Response(text=json.dumps(data, default=str), content_type="application/json")
 
 
 async def _api_renames(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     try:
         limit  = min(int(request.query.get("limit", 30)), 100)
@@ -503,10 +491,9 @@ def _make_spotify_callback(bot: Bot):
         code = request.query.get("code")
         error = request.query.get("error")
         state = request.query.get("state", "")
-        try:
-            user_id = int(state)
-        except (ValueError, TypeError):
-            return aiohttp_web.Response(text="Bad request", status=400)
+        user_id = await consume_spotify_oauth_state(request.app.get("redis"), state)
+        if not user_id:
+            return aiohttp_web.Response(text="Bad or expired OAuth state", status=400)
 
         if error or not code:
             try:
@@ -581,6 +568,9 @@ async def _test_proxy_url(proxy_url: str) -> tuple[bool, str]:
     """Test a proxy by fetching api.ipify.org through it. Returns (ok, detail)."""
     import aiohttp
     from urllib.parse import urlparse
+    safe, reason = await is_safe_proxy_url(proxy_url)
+    if not safe:
+        return False, reason
     try:
         if proxy_url.lower().startswith("socks"):
             from aiohttp_socks import ProxyConnector
@@ -611,21 +601,6 @@ async def _test_proxy_url(proxy_url: str) -> tuple[bool, str]:
                     return False, f"HTTP {resp.status}"
     except Exception as e:
         return False, str(e)[:120]
-
-
-def _mask_proxy_url(url: str) -> str:
-    """Return proxy URL with password replaced by *** for safe display/logging."""
-    from urllib.parse import urlparse, urlunparse
-    try:
-        p = urlparse(url)
-        if p.password:
-            netloc = f"{p.username}:***@{p.hostname}"
-            if p.port:
-                netloc += f":{p.port}"
-            return urlunparse((p.scheme, netloc, p.path, p.params, p.query, p.fragment))
-    except Exception:
-        pass
-    return url
 
 
 def _proxy_short_label(url: str) -> str:
@@ -740,17 +715,22 @@ async def _check_sc_cookies_task(bot: Bot) -> None:
 # ── Proxy API handlers ────────────────────────────────────────────────────────
 
 async def _api_network_status(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     from bot.handlers import common as hcommon
+    status = dict(hcommon.get_network_status())
+    if status.get("active_proxy"):
+        status["active_proxy"] = mask_proxy_url(status["active_proxy"])
+    if status.get("yt_active_proxy"):
+        status["yt_active_proxy"] = mask_proxy_url(status["yt_active_proxy"])
     return aiohttp_web.Response(
-        text=json.dumps(hcommon.get_network_status()),
+        text=json.dumps(status),
         content_type="application/json",
     )
 
 
 async def _api_proxies_get(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     redis = request.app["redis"]
     from bot.handlers import common as hcommon
@@ -765,7 +745,7 @@ async def _api_proxies_get(request: aiohttp_web.Request) -> aiohttp_web.Response
     for i, p in enumerate(proxies):
         result.append({
             **p,
-            "url": _mask_proxy_url(p["url"]),
+            "url": mask_proxy_url(p["url"]),
             "active": p["url"] == active_sc_url,
             "active_sc": p["url"] == active_sc_url,
             "active_yt": p["url"] == active_yt_url,
@@ -775,9 +755,9 @@ async def _api_proxies_get(request: aiohttp_web.Request) -> aiohttp_web.Response
 
 
 async def _api_proxies_add(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
-    if not _check_csrf(request):
+    if not check_csrf(request):
         return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
     try:
         body = await request.json()
@@ -788,6 +768,9 @@ async def _api_proxies_add(request: aiohttp_web.Request) -> aiohttp_web.Response
     url = _normalize_proxy_url(url) or ""
     if not url:
         return aiohttp_web.Response(status=422, text="Invalid proxy URL")
+    safe, reason = await is_safe_proxy_url(url)
+    if not safe:
+        return aiohttp_web.Response(status=422, text=reason)
 
     redis = request.app["redis"]
     bot: Bot = request.app["bot"]
@@ -805,27 +788,32 @@ async def _api_proxies_add(request: aiohttp_web.Request) -> aiohttp_web.Response
 
     # Update runtime list
     hcommon._sc_proxies.append(url)
-    log.info("SC proxy added via dashboard: %s", _mask_proxy_url(url))
+    masked = mask_proxy_url(url)
+    log.info("SC proxy added via dashboard: %s", masked)
 
     # Notify admin
     try:
         await bot.send_message(
             settings.ADMIN_ID,
             f"🔌 <b>Новый SC прокси добавлен через дашборд</b>\n\n"
-            f"<code>{_mask_proxy_url(url)}</code>\n"
+            f"<code>{masked}</code>\n"
             f"Метка: <b>{_proxy_short_label(url)}</b>",
             parse_mode="HTML",
         )
     except Exception as e:
         log.warning("Failed to notify admin about new proxy: %s", e)
 
-    return aiohttp_web.Response(text=json.dumps(entry), content_type="application/json", status=201)
+    return aiohttp_web.Response(
+        text=json.dumps({**entry, "url": masked}),
+        content_type="application/json",
+        status=201,
+    )
 
 
 async def _api_proxies_delete(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
-    if not _check_csrf(request):
+    if not check_csrf(request):
         return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
     try:
         idx = int(request.match_info["idx"])
@@ -848,15 +836,16 @@ async def _api_proxies_delete(request: aiohttp_web.Request) -> aiohttp_web.Respo
     hcommon._sc_proxy_index = -1
     sc_downloader.set_active_proxy("")
     hcommon.cancel_recovery_check()
-    log.info("SC proxy removed via dashboard: %s", _mask_proxy_url(removed["url"]))
+    masked = mask_proxy_url(removed["url"])
+    log.info("SC proxy removed via dashboard: %s", masked)
 
-    return aiohttp_web.Response(text=json.dumps({"removed": _mask_proxy_url(removed["url"])}), content_type="application/json")
+    return aiohttp_web.Response(text=json.dumps({"removed": masked}), content_type="application/json")
 
 
 async def _api_proxies_test(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
-    if not _check_csrf(request):
+    if not check_csrf(request):
         return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
     try:
         idx = int(request.match_info["idx"])
@@ -877,7 +866,7 @@ async def _api_proxies_test(request: aiohttp_web.Request) -> aiohttp_web.Respons
     proxies[idx]["last_test_detail"] = detail
     await _save_proxies_to_redis(redis, proxies)
 
-    log.info("SC proxy test [%d] %s: ok=%s detail=%s", idx, url, ok, detail)
+    log.info("SC proxy test [%d] %s: ok=%s detail=%s", idx, mask_proxy_url(url), ok, detail)
     return aiohttp_web.Response(
         text=json.dumps({"ok": ok, "detail": detail}),
         content_type="application/json",
@@ -887,7 +876,7 @@ async def _api_proxies_test(request: aiohttp_web.Request) -> aiohttp_web.Respons
 # ── Moderation API — Bans ─────────────────────────────────────────────────
 
 async def _api_bans_get(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     data = await db.get_banned_users()
     return aiohttp_web.Response(
@@ -896,9 +885,9 @@ async def _api_bans_get(request: aiohttp_web.Request) -> aiohttp_web.Response:
 
 
 async def _api_bans_add(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
-    if not _check_csrf(request):
+    if not check_csrf(request):
         return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
     try:
         body     = await request.json()
@@ -931,9 +920,9 @@ async def _api_bans_add(request: aiohttp_web.Request) -> aiohttp_web.Response:
 
 
 async def _api_bans_delete(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
-    if not _check_csrf(request):
+    if not check_csrf(request):
         return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
     try:
         user_id = int(request.match_info["user_id"])
@@ -949,7 +938,7 @@ async def _api_bans_delete(request: aiohttp_web.Request) -> aiohttp_web.Response
 # ── Moderation API — Batch Whitelist ──────────────────────────────────────
 
 async def _api_batch_wl_get(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     data = await db.get_batch_whitelist()
     return aiohttp_web.Response(
@@ -958,9 +947,9 @@ async def _api_batch_wl_get(request: aiohttp_web.Request) -> aiohttp_web.Respons
 
 
 async def _api_batch_wl_add(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
-    if not _check_csrf(request):
+    if not check_csrf(request):
         return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
     try:
         body     = await request.json()
@@ -992,9 +981,9 @@ async def _api_batch_wl_add(request: aiohttp_web.Request) -> aiohttp_web.Respons
 
 
 async def _api_batch_wl_delete(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
-    if not _check_csrf(request):
+    if not check_csrf(request):
         return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
     try:
         user_id = int(request.match_info["user_id"])
@@ -1010,7 +999,7 @@ async def _api_batch_wl_delete(request: aiohttp_web.Request) -> aiohttp_web.Resp
 # ── Moderation API — Batch Access Requests ────────────────────────────────
 
 async def _api_batch_requests_get(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     data = await db.get_pending_requests()
     return aiohttp_web.Response(
@@ -1019,9 +1008,9 @@ async def _api_batch_requests_get(request: aiohttp_web.Request) -> aiohttp_web.R
 
 
 async def _api_batch_requests_resolve(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
-    if not _check_csrf(request):
+    if not check_csrf(request):
         return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
     action = request.match_info.get("action", "")
     if action not in ("approve", "reject"):
@@ -1091,7 +1080,7 @@ def _json_cookies_to_netscape(raw: str) -> str:
 
 
 async def _api_cookies_get(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
     result = {}
     for key, path in [("sc", settings.SC_COOKIE_FILE), ("yt", settings.YT_COOKIE_FILE)]:
@@ -1105,18 +1094,22 @@ async def _api_cookies_get(request: aiohttp_web.Request) -> aiohttp_web.Response
                 mtime = datetime.fromtimestamp(
                     os.path.getmtime(path), tz=timezone.utc
                 ).isoformat(timespec="seconds")
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    content_text = fh.read()
+                content_text = await asyncio.to_thread(_read_text_file, path)
             result[key] = {"path": path, "content": content_text, "mtime": mtime}
         except Exception as e:
             result[key] = {"path": path, "content": None, "mtime": None, "error": str(e)[:120]}
     return aiohttp_web.Response(text=json.dumps(result), content_type="application/json")
 
 
+def _write_text_file(path: str, content: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(content)
+
+
 async def _api_cookies_post(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
-    if not _check_csrf(request):
+    if not check_csrf(request):
         return aiohttp_web.Response(status=403, text='{"error":"CSRF check failed"}', content_type="application/json")
     source = request.match_info["source"]
     if source not in ("sc", "yt"):
@@ -1140,8 +1133,7 @@ async def _api_cookies_post(request: aiohttp_web.Request) -> aiohttp_web.Respons
         except Exception as e:
             return aiohttp_web.Response(status=400, text=f"Failed to parse JSON cookies: {e}")
     try:
-        with open(path, "w", encoding="utf-8", newline="") as fh:
-            fh.write(new_content)
+        await asyncio.to_thread(_write_text_file, path, new_content)
         mtime = datetime.fromtimestamp(
             os.path.getmtime(path), tz=timezone.utc
         ).isoformat(timespec="seconds")
@@ -1157,54 +1149,42 @@ async def _api_cookies_post(request: aiohttp_web.Request) -> aiohttp_web.Respons
 
 # ── Mini App player ──────────────────────────────────────────────────────
 
-def _validate_tg_init_data(init_data: str) -> int | None:
-    """Validate Telegram WebApp initData HMAC. Returns user_id or None if invalid."""
-    import hashlib
-    import hmac as _hmac
-    from urllib.parse import parse_qsl
-    try:
-        params = dict(parse_qsl(init_data, strict_parsing=True))
-        hash_value = params.pop("hash", None)
-        if not hash_value:
-            return None
-        data_check = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
-        secret = _hmac.new(b"WebAppData", settings.BOT_TOKEN.encode(), hashlib.sha256).digest()
-        computed = _hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
-        if not _hmac.compare_digest(computed, hash_value):
-            return None
-        import time as _time_auth
-        auth_date = params.get("auth_date")
-        if not auth_date or _time_auth.time() - int(auth_date) > 86400:  # 24h window
-            log.warning("initData expired or missing auth_date")
-            return None
-        import json as _json
-        user = _json.loads(params.get("user", "{}"))
-        uid = user.get("id")
-        return int(uid) if uid else None
-    except Exception as e:
-        log.warning("_validate_tg_init_data error: %s", e)
-        return None
-
-
 async def _miniapp_handler(request: aiohttp_web.Request) -> aiohttp_web.Response:
     """Serve the Mini App SPA index.html."""
     index = os.path.join(_MINIAPP_DIR, "index.html")
     if not os.path.exists(index):
         return aiohttp_web.Response(text="Mini App not built yet", status=404)
-    with open(index, "r", encoding="utf-8") as f:
-        return aiohttp_web.Response(text=f.read(), content_type="text/html", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+    html = await asyncio.to_thread(_read_text_file, index)
+    return aiohttp_web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+
+async def _api_player_session(request: aiohttp_web.Request) -> aiohttp_web.Response:
+    """Exchange Telegram initData header for an HttpOnly player_session cookie."""
+    user_id, err = await authenticate_player_request(request, allow_query_tma=False)
+    if err is not None:
+        return err
+    redis = request.app.get("redis")
+    if redis is None:
+        return aiohttp_web.Response(status=503, text='{"error":"storage_unavailable"}', content_type="application/json")
+    sid = await create_player_session(redis, user_id)
+    https = is_https_request(request)
+    resp = aiohttp_web.Response(text='{"ok":true}', content_type="application/json")
+    resp.set_cookie(
+        PLAYER_SESSION_COOKIE, sid,
+        max_age=PLAYER_SESSION_TTL,
+        httponly=True,
+        secure=https,
+        samesite="None" if https else "Lax",
+        path="/",
+    )
+    return resp
 
 
 async def _api_player_tracks(request: aiohttp_web.Request) -> aiohttp_web.Response:
     """Return track history for the authenticated Mini App user."""
-    init_data = request.headers.get("X-Tg-Init-Data", "")
-    user_id = _validate_tg_init_data(init_data)
-    if not user_id:
-        return aiohttp_web.Response(status=401, text='{"error":"unauthorized"}',
-                                    content_type="application/json")
-    if _check_player_rl(user_id):
-        return aiohttp_web.Response(status=429, text='{"error":"rate_limited"}',
-                                    content_type="application/json")
+    user_id, err = await authenticate_player_request(request, allow_query_tma=False)
+    if err is not None:
+        return err
     try:
         limit = min(int(request.query.get("limit", 500)), 1000)
     except ValueError:
@@ -1251,6 +1231,9 @@ async def _bg_upload_to_minio(file_id: str, bot: "Bot", local_path: str | None =
     If local_path is given and exists on disk, uploads directly.
     Otherwise re-downloads from Telegram into a temp file (works with local bot API cache).
     """
+    if file_id in _minio_uploading:
+        return
+    _minio_uploading.add(file_id)
     import tempfile as _tmpmod
     import os as _bos
     from utils import s3 as _s3
@@ -1272,6 +1255,7 @@ async def _bg_upload_to_minio(file_id: str, bot: "Bot", local_path: str | None =
     except Exception as _e:
         log.warning("bg_upload_to_minio failed file_id=...%s: %s", file_id[-8:], _e)
     finally:
+        _minio_uploading.discard(file_id)
         if _tmp_path:
             try:
                 _bos.unlink(_tmp_path)
@@ -1280,18 +1264,21 @@ async def _bg_upload_to_minio(file_id: str, bot: "Bot", local_path: str | None =
 
 
 async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.StreamResponse:
-    """Stream audio file by file_id. Resolves via Local Bot API or Telegram CDN.
+    """Stream audio file by file_id. Resolves via MinIO, Local Bot API, or Telegram CDN.
     Supports HTTP Range requests (required by Safari/WebKit on iOS).
     """
-    init_data = (request.headers.get("X-Tg-Init-Data", "")
-                 or request.query.get("tma", ""))
-    if not _validate_tg_init_data(init_data):
-        return aiohttp_web.Response(status=401)
+    user_id, err = await authenticate_player_request(request, allow_query_tma=True, media=True)
+    if err is not None:
+        return err
 
     file_id = request.match_info["file_id"]
+    if not await db.user_owns_file(user_id, file_id):
+        return aiohttp_web.Response(status=403, text='{"error":"forbidden"}', content_type="application/json")
 
     # Fast path: stream directly from MinIO if object_key exists
+    _stream_resp: aiohttp_web.StreamResponse | None = None
     try:
+        from botocore.exceptions import ClientError as _S3ClientError
         from utils.db import get_object_key as _get_obj_key
         from utils import s3 as _s3
         _obj_key = await _get_obj_key(file_id)
@@ -1300,27 +1287,45 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
             _get_kwargs = {"Bucket": _s3.settings.MINIO_BUCKET, "Key": _obj_key}
             if _range:
                 _get_kwargs["Range"] = _range
-            _s3_resp = await asyncio.to_thread(_s3._client().get_object, **_get_kwargs)
-            _status = 206 if _range else 200
-            _hdrs = {
-                "Content-Type": "audio/mpeg",
-                "Accept-Ranges": "bytes",
-                "Cache-Control": "no-cache",
-            }
-            if "ContentRange" in _s3_resp:
-                _hdrs["Content-Range"] = _s3_resp["ContentRange"]
-            if "ContentLength" in _s3_resp:
-                _hdrs["Content-Length"] = str(_s3_resp["ContentLength"])
-            _stream_resp = aiohttp_web.StreamResponse(status=_status, headers=_hdrs)
-            await _stream_resp.prepare(request)
+            try:
+                _s3_resp = await asyncio.to_thread(_s3._client().get_object, **_get_kwargs)
+            except _S3ClientError as _ce:
+                code = str(_ce.response.get("Error", {}).get("Code", ""))
+                http_code = _ce.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if code == "InvalidRange" or http_code == 416:
+                    return aiohttp_web.Response(status=416)
+                raise
             _body = _s3_resp["Body"]
-            while True:
-                _chunk = await asyncio.to_thread(_body.read, 65536)
-                if not _chunk:
-                    break
-                await _stream_resp.write(_chunk)
-            return _stream_resp
+            try:
+                _status = 206 if ("ContentRange" in _s3_resp or _range) else 200
+                _hdrs = {
+                    "Content-Type": _s3_resp.get("ContentType") or "audio/mpeg",
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "no-cache",
+                }
+                if "ContentRange" in _s3_resp:
+                    _hdrs["Content-Range"] = _s3_resp["ContentRange"]
+                if "ContentLength" in _s3_resp:
+                    _hdrs["Content-Length"] = str(_s3_resp["ContentLength"])
+                _stream_resp = aiohttp_web.StreamResponse(status=_status, headers=_hdrs)
+                await _stream_resp.prepare(request)
+                while True:
+                    _chunk = await asyncio.to_thread(_body.read, 65536)
+                    if not _chunk:
+                        break
+                    await _stream_resp.write(_chunk)
+                return _stream_resp
+            except (ConnectionResetError, asyncio.CancelledError):
+                return _stream_resp
+            finally:
+                try:
+                    await asyncio.to_thread(_body.close)
+                except Exception:
+                    pass
     except Exception as _s3_err:
+        if _stream_resp is not None and _stream_resp.prepared:
+            # Client aborted mid-stream — never fall through to Telegram on an already-started response.
+            return _stream_resp
         log.warning("MinIO stream failed for file_id=%s: %s — falling back", file_id, _s3_err)
 
     bot: Bot = request.app["bot"]
@@ -1348,7 +1353,7 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
     # Recovery: if Local Bot API rejected the file_id as stale, forward the original
     # message to obtain a fresh file_id, update the DB, and retry.
     if tg_file is None and "wrong file_id" in str(e).lower():
-        _recovery_user = _validate_tg_init_data(init_data)
+        _recovery_user = user_id
         if _recovery_user:
             _msg_id = await db.get_track_message_id(_recovery_user, file_id)
             if _msg_id:
@@ -1415,7 +1420,6 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
         except Exception as ce:
             log.warning("player stream cloud fallback failed: %s", ce)
         # Fallback 2: Pyrogram proxy for migrated tracks
-        user_id = _validate_tg_init_data(init_data)
         if user_id:
             msg_id = await db.get_track_message_id(user_id, file_id)
             proxy_url = f"http://127.0.0.1:8991/stream/{file_id}"
@@ -1484,7 +1488,7 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
             log.info("player stream: rel_path=%r", _rel_path)
 
     if file_path.startswith("/") and os.path.exists(file_path) and os.access(file_path, os.R_OK):
-        asyncio.create_task(_bg_upload_to_minio(file_id, bot, file_path))
+        _spawn_bg_task(_bg_upload_to_minio(file_id, bot, file_path))
         import aiofiles
         mime = _mime_from_path(file_path)
         file_size = os.stat(file_path).st_size
@@ -1549,7 +1553,7 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
                         await resp.prepare(request)
                         async for chunk in upstream.content.iter_chunked(65536):
                             await resp.write(chunk)
-                        asyncio.create_task(_bg_upload_to_minio(file_id, bot))
+                        _spawn_bg_task(_bg_upload_to_minio(file_id, bot))
                         return resp
         except Exception as e:
             log.warning("player stream local proxy failed: %s", e)
@@ -1579,12 +1583,9 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
 
 
 async def _api_player_delete(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    init_data = request.headers.get('X-Tg-Init-Data', '')
-    user_id = _validate_tg_init_data(init_data)
-    if not user_id:
-        return aiohttp_web.Response(status=401, text='{"error":"unauthorized"}', content_type='application/json')
-    if _check_player_rl(user_id):
-        return aiohttp_web.Response(status=429, text='{"error":"rate_limited"}', content_type='application/json')
+    user_id, err = await authenticate_player_request(request, allow_query_tma=False)
+    if err is not None:
+        return err
     file_id = request.match_info['file_id']
     await db.delete_track_from_history(user_id, file_id)
     return aiohttp_web.Response(text='{"ok":true}', content_type='application/json')
@@ -1593,13 +1594,12 @@ async def _api_player_delete(request: aiohttp_web.Request) -> aiohttp_web.Respon
 async def _api_player_update_meta(request: aiohttp_web.Request) -> aiohttp_web.Response:
     """Update custom title, artist, or cover for a track in the Mini App player."""
     import uuid, pathlib, time as _time
-    init_data = request.headers.get("X-Tg-Init-Data", "")
-    user_id = _validate_tg_init_data(init_data)
-    if not user_id:
-        return aiohttp_web.Response(status=401, text='{"error":"unauthorized"}', content_type="application/json")
-    if _check_player_rl(user_id):
-        return aiohttp_web.Response(status=429, text='{"error":"rate_limited"}', content_type="application/json")
+    user_id, err = await authenticate_player_request(request, allow_query_tma=False)
+    if err is not None:
+        return err
     file_id = request.match_info["file_id"]
+    if not await db.user_owns_file(user_id, file_id):
+        return aiohttp_web.Response(status=403, text='{"error":"forbidden"}', content_type="application/json")
     custom_title: str | None = None
     custom_artist: str | None = None
     custom_cover_path: str | None = None
@@ -1630,7 +1630,7 @@ async def _api_player_update_meta(request: aiohttp_web.Request) -> aiohttp_web.R
                     continue
                 safe_fid = file_id[:20].replace("/", "_").replace("\\", "_").replace(".", "_")
                 fname = f"{user_id}_{safe_fid}_{uuid.uuid4().hex[:8]}.jpg"
-                (covers_dir / fname).write_bytes(data)
+                await asyncio.to_thread((covers_dir / fname).write_bytes, data)
                 custom_cover_path = fname
                 ts = int(_time.time())
     else:
@@ -1658,52 +1658,54 @@ async def _api_player_update_meta(request: aiohttp_web.Request) -> aiohttp_web.R
 
 
 async def _api_player_thumb(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    """Proxy thumbnail image for a track by file_id."""
-    init_data = (request.headers.get("X-Tg-Init-Data", "")
-                 or request.query.get("tma", ""))
-    _uid_cover = _validate_tg_init_data(init_data)
-    if not _uid_cover:
-        return aiohttp_web.Response(status=401)
+    """Proxy thumbnail image for a track by file_id (never leaks BOT_TOKEN via redirect)."""
+    user_id, err = await authenticate_player_request(request, allow_query_tma=True, media=True)
+    if err is not None:
+        return err
     file_id = request.match_info["file_id"]
     # fid query param carries the audio file_id when thumb_id is used as the path segment
     audio_file_id = request.query.get("fid") or file_id
+
+    owns_audio = await db.user_owns_file(user_id, audio_file_id)
+    owns_file = owns_audio if file_id == audio_file_id else await db.user_owns_file(user_id, file_id)
+    if not (owns_audio or owns_file):
+        return aiohttp_web.Response(status=403, text='{"error":"forbidden"}', content_type="application/json")
+
     # Serve custom cover if the user uploaded one for this track
-    if _uid_cover:
-        _custom = await db.get_track_custom_cover(_uid_cover, audio_file_id)
-        if _custom:
-            import pathlib as _pl
-            _cf = _pl.Path("/app/miniapp_dist/covers") / _pl.Path(_custom).name
-            if _cf.exists():
-                return aiohttp_web.Response(
-                    body=_cf.read_bytes(),
-                    content_type="image/jpeg",
-                    headers={"Cache-Control": "no-store, no-cache"},
-                )
-            else:
-                log.warning("Custom cover file missing on disk: %s (user=%s track=%s)", _cf, _uid_cover, audio_file_id)
+    _custom = await db.get_track_custom_cover(user_id, audio_file_id)
+    if _custom:
+        import pathlib as _pl
+        _cf = _pl.Path("/app/miniapp_dist/covers") / _pl.Path(_custom).name
+        if _cf.exists():
+            cover_bytes = await asyncio.to_thread(_cf.read_bytes)
+            return aiohttp_web.Response(
+                body=cover_bytes,
+                content_type="image/jpeg",
+                headers={"Cache-Control": "no-store, no-cache"},
+            )
+        else:
+            log.warning("Custom cover file missing on disk: %s (user=%s track=%s)", _cf, user_id, audio_file_id)
+
     bot: Bot = request.app["bot"]
     try:
         tg_file = await bot.get_file(file_id)
     except Exception as e:
         log.warning("player thumb get_file failed: %s", e)
-        user_id = _validate_tg_init_data(init_data)
-        if user_id:
-            audio_file_id = request.query.get("fid") or file_id
-            msg_id = await db.get_track_message_id(user_id, audio_file_id)
-            proxy_url = f"http://127.0.0.1:8991/thumb/{file_id}"
-            if msg_id:
-                proxy_url += f"?msg={msg_id}&chat={user_id}"
-            import aiohttp as _aiohttp
-            try:
-                async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=60)) as sess:
-                    async with sess.get(proxy_url) as upstream:
-                        if upstream.status == 200:
-                            data = await upstream.read()
-                            ct = upstream.headers.get("Content-Type", "image/jpeg")
-                            return aiohttp_web.Response(body=data, content_type=ct,
-                                headers={"Cache-Control": "public, max-age=86400"})
-            except Exception as pe:
-                log.warning("player thumb pyrogram proxy failed: %s", pe)
+        msg_id = await db.get_track_message_id(user_id, audio_file_id)
+        proxy_url = f"http://127.0.0.1:8991/thumb/{file_id}"
+        if msg_id:
+            proxy_url += f"?msg={msg_id}&chat={user_id}"
+        import aiohttp as _aiohttp
+        try:
+            async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=30)) as sess:
+                async with sess.get(proxy_url) as upstream:
+                    if upstream.status == 200:
+                        data = await upstream.read()
+                        ct = upstream.headers.get("Content-Type", "image/jpeg")
+                        return aiohttp_web.Response(body=data, content_type=ct,
+                            headers={"Cache-Control": "public, max-age=86400"})
+        except Exception as pe:
+            log.warning("player thumb pyrogram proxy failed: %s", pe)
         return aiohttp_web.Response(status=404)
     file_path = tg_file.file_path or ""
     if file_path.startswith("/") and os.path.exists(file_path) and os.access(file_path, os.R_OK):
@@ -1716,7 +1718,7 @@ async def _api_player_thumb(request: aiohttp_web.Request) -> aiohttp_web.Respons
         local_url = f"{settings.LOCAL_API_URL}/file/bot{settings.BOT_TOKEN}/{file_path}"
         import aiohttp as _aiohttp
         try:
-            async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=60)) as sess:
+            async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=30)) as sess:
                 async with sess.get(local_url) as upstream:
                     if upstream.status == 200:
                         data = await upstream.read()
@@ -1725,13 +1727,25 @@ async def _api_player_thumb(request: aiohttp_web.Request) -> aiohttp_web.Respons
                             headers={"Cache-Control": "public, max-age=86400"})
         except Exception as e:
             log.warning("player thumb proxy failed: %s", e)
-    cdn_url = f"https://api.telegram.org/file/bot{settings.BOT_TOKEN}/{file_path}"
-    raise aiohttp_web.HTTPFound(cdn_url)
+    if file_path:
+        cdn_url = f"https://api.telegram.org/file/bot{settings.BOT_TOKEN}/{file_path.lstrip('/')}"
+        import aiohttp as _aiohttp
+        try:
+            async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(sock_connect=10, sock_read=20)) as sess:
+                async with sess.get(cdn_url) as upstream:
+                    if upstream.status == 200:
+                        data = await upstream.read()
+                        ct = upstream.headers.get("Content-Type", "image/jpeg")
+                        return aiohttp_web.Response(body=data, content_type=ct,
+                            headers={"Cache-Control": "public, max-age=86400"})
+        except Exception as e:
+            log.warning("player thumb CDN proxy failed: %s", e)
+    return aiohttp_web.Response(status=404)
 
 # ── System API ────────────────────────────────────────────────────────────
 
 async def _api_system(request: aiohttp_web.Request) -> aiohttp_web.Response:
-    if not _check_auth(request):
+    if not await check_dashboard_auth(request):
         return aiohttp_web.Response(status=401)
 
     db_stats = await db.get_system_stats()
@@ -1856,6 +1870,25 @@ def _build_storage():
     return storage
 
 
+async def _miniapp_asset(req: aiohttp_web.Request) -> aiohttp_web.Response:
+    fname = req.match_info["filename"]
+    target = resolve_asset_path(os.path.join(_MINIAPP_DIR, "assets"), fname)
+    if target is None:
+        return aiohttp_web.Response(status=404)
+    ct = "application/javascript" if fname.endswith(".js") else ("text/css" if fname.endswith(".css") else "application/octet-stream")
+    data = await asyncio.to_thread(_read_bytes_file, str(target))
+    return aiohttp_web.Response(
+        body=data,
+        content_type=ct,
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+def _validate_webhook_config() -> None:
+    if settings.WEBHOOK_URL and not settings.WEBHOOK_SECRET.strip():
+        raise RuntimeError("WEBHOOK_SECRET must be set when WEBHOOK_URL is enabled")
+
+
 async def main() -> None:
     global _startup_time
     _startup_time = time.time()
@@ -1863,6 +1896,7 @@ async def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    _validate_webhook_config()
 
     if settings.POSTGRES_URL:
         try:
@@ -1904,13 +1938,17 @@ async def main() -> None:
     from utils import s3 as _s3_startup
     await _s3_startup.setup()
 
+    runner: aiohttp_web.AppRunner | None = None
     need_server = bool(
         (settings.SPOTIFY_CLIENT_ID and settings.SPOTIFY_CALLBACK_PORT)
         or settings.WEBHOOK_URL
         or settings.DASHBOARD_TOKEN
     )
     if need_server:
-        web_app = aiohttp_web.Application()
+        web_app = aiohttp_web.Application(
+            middlewares=[security_headers_middleware],
+            client_max_size=8 * 1024 * 1024,
+        )
         web_app["bot"]   = bot
         web_app["redis"] = _redis
         web_app["storage"] = dp.storage
@@ -1925,7 +1963,7 @@ async def main() -> None:
             web_app.router.add_get("/dashboard",         _dashboard_handler)
             web_app.router.add_get("/dashboard/login",   _dashboard_login_get)
             web_app.router.add_post("/dashboard/login",  _dashboard_login_post)
-            web_app.router.add_get("/dashboard/logout",  _dashboard_logout)
+            web_app.router.add_post("/dashboard/logout", _dashboard_logout)
             web_app.router.add_get("/api/stats",        _api_stats)
             web_app.router.add_get("/api/cache",        _api_cache)
             web_app.router.add_get("/api/events",       _api_events)
@@ -1957,20 +1995,11 @@ async def main() -> None:
             web_app.router.add_get("/api/system",               _api_system)
             log.info("Dashboard registered at /dashboard")
 
-        # Mini App player (public — auth via Telegram initData)
+        # Mini App player (public — auth via Telegram initData / session cookie)
         web_app.router.add_get("/player",  _miniapp_handler)
         web_app.router.add_get("/player/", _miniapp_handler)
-        if os.path.isdir(os.path.join(_MINIAPP_DIR, "assets")):
-            async def _miniapp_asset(req: aiohttp_web.Request) -> aiohttp_web.Response:
-                fname = req.match_info["filename"]
-                fpath = os.path.join(_MINIAPP_DIR, "assets", fname)
-                if not os.path.isfile(fpath):
-                    return aiohttp_web.Response(status=404)
-                ct = "application/javascript" if fname.endswith(".js") else ("text/css" if fname.endswith(".css") else "application/octet-stream")
-                with open(fpath, "rb") as f:
-                    return aiohttp_web.Response(body=f.read(), content_type=ct,
-                        headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-            web_app.router.add_get("/player/assets/{filename}", _miniapp_asset)
+        web_app.router.add_get("/player/assets/{filename}", _miniapp_asset)
+        web_app.router.add_post("/api/player/session",         _api_player_session)
         web_app.router.add_get("/api/player/tracks",           _api_player_tracks)
         web_app.router.add_get("/api/player/stream/{file_id}", _api_player_stream)
         web_app.router.add_get("/api/player/thumb/{file_id}",  _api_player_thumb)
@@ -1988,9 +2017,9 @@ async def main() -> None:
                     try:
                         await bot.set_webhook(
                             url=wh_url,
-                            secret_token=settings.WEBHOOK_SECRET or None,
+                            secret_token=settings.WEBHOOK_SECRET,
                             allowed_updates=["message", "callback_query", "inline_query", "chosen_inline_result"],
-                            drop_pending_updates=(attempt == 0),
+                            drop_pending_updates=False,
                         )
                         log.info("Webhook set: %s (attempt %d)", wh_url, attempt + 1)
                         return
@@ -1999,11 +2028,11 @@ async def main() -> None:
                         await asyncio.sleep(15)
                 log.error("set_webhook failed after 12 attempts — bot will not receive webhook updates")
 
-            asyncio.create_task(_set_webhook_with_retry())
+            _spawn_bg_task(_set_webhook_with_retry())
             SimpleRequestHandler(
                 dispatcher=dp,
                 bot=bot,
-                secret_token=settings.WEBHOOK_SECRET or None,
+                secret_token=settings.WEBHOOK_SECRET,
             ).register(web_app, path=webhook_path)
             log.info("Webhook mode: %s%s", settings.WEBHOOK_URL, webhook_path)
 
@@ -2016,14 +2045,41 @@ async def main() -> None:
     await detect_and_store_server_ip()
     if db._pool:
         await db.cleanup_old_batch_live()
-    asyncio.create_task(_check_sc_cookies_task(bot))
-    asyncio.create_task(_daily_digest_task(bot))
-    asyncio.create_task(_audio_gc_task())
+    _spawn_bg_task(_check_sc_cookies_task(bot))
+    _spawn_bg_task(_daily_digest_task(bot))
+    _spawn_bg_task(_audio_gc_task())
     log.info("Bot started")
-    if settings.WEBHOOK_URL:
-        await asyncio.Event().wait()
-    else:
-        await dp.start_polling(bot, allowed_updates=["message", "callback_query", "inline_query", "chosen_inline_result"])
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    try:
+        if settings.WEBHOOK_URL:
+            await stop_event.wait()
+        else:
+            await dp.start_polling(bot, allowed_updates=["message", "callback_query", "inline_query", "chosen_inline_result"])
+    finally:
+        log.info("Shutting down gracefully…")
+        for task in list(_bg_tasks):
+            task.cancel()
+        if _bg_tasks:
+            await asyncio.gather(*list(_bg_tasks), return_exceptions=True)
+        if runner is not None:
+            try:
+                await runner.cleanup()
+            except Exception as exc:
+                log.warning("HTTP runner cleanup error: %s", exc)
+        for closer in (bot.session.close, dp.storage.close, _redis.aclose, db.close_pool):
+            try:
+                await closer()
+            except Exception as exc:
+                log.warning("Shutdown cleanup error (%s): %s", closer, exc)
+        log.info("Shutdown complete")
 
 
 if __name__ == "__main__":

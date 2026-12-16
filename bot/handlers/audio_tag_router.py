@@ -11,6 +11,7 @@ from aiogram.filters import StateFilter
 
 from bot.states import AudioTagFlow, ExportFlow, SCSearchFlow
 from bot.keyboards import (
+    EMPTY_KB,
     audio_tag_cancel_keyboard,
     audio_tag_field_keyboard,
     audio_tag_back_to_selection_keyboard,
@@ -527,7 +528,10 @@ async def audio_tag_apply(call: CallbackQuery, state: FSMContext) -> None:
     cover_b64 = data.get("cover_b64")
     cover_bytes = base64.b64decode(cover_b64) if cover_b64 else None
     await call.answer()
-    await call.message.edit_reply_markup(reply_markup=None)
+    try:
+        await call.message.edit_reply_markup(reply_markup=EMPTY_KB)
+    except Exception:
+        pass
     await _process_and_send(call.message, state, cover_bytes=cover_bytes, from_user=call.from_user)
 
 

@@ -9,6 +9,7 @@ from aiogram.fsm.context import FSMContext
 
 from bot.states import ExportFlow, SCBatchFlow, SpotifyFlow
 from bot.keyboards import (
+    EMPTY_KB,
     service_keyboard,
     export_source_keyboard,
     share_source_keyboard,
@@ -93,7 +94,9 @@ async def on_spotify_liked(call: CallbackQuery, state: FSMContext) -> None:
         await call.answer("Spotify не настроен на этом боте.", show_alert=True)
         return
     try:
-        auth_url = await source.get_auth_url(state=str(call.from_user.id))
+        from web.security import create_spotify_oauth_state
+        oauth_state = await create_spotify_oauth_state(state.storage.redis, call.from_user.id)
+        auth_url = await source.get_auth_url(state=oauth_state)
     except Exception as e:
         log.exception("Spotify get_auth_url failed: %s", e)
         await call.answer("❌ Ошибка подключения к Spotify.", show_alert=True)
@@ -417,7 +420,7 @@ async def on_spotify_download_filtered(call: CallbackQuery, state: FSMContext) -
         await call.answer("Данные недоступны. Начни заново.", show_alert=True)
         return
     try:
-        await call.message.edit_reply_markup(reply_markup=None)
+        await call.message.edit_reply_markup(reply_markup=EMPTY_KB)
     except Exception:
         pass
     await state.update_data(sc_tracks=filtered, sc_resume_back_cb="spotify_actions", sc_filter_artists=[], sc_original_tracks=None)

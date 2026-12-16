@@ -13,6 +13,7 @@ from aiogram.fsm.context import FSMContext
 
 from bot.states import ExportFlow, SCSearchFlow, SCBatchFlow, YMShareFlow, FAQFlow
 from bot.keyboards import (
+    EMPTY_KB,
     service_keyboard,
     start_keyboard,
     export_source_keyboard,
@@ -788,7 +789,7 @@ async def on_export_download_filtered(call: CallbackQuery, state: FSMContext) ->
         await call.answer("Данные недоступны. Введи /start чтобы начать заново.", show_alert=True)
         return
     try:
-        await call.message.edit_reply_markup(reply_markup=None)
+        await call.message.edit_reply_markup(reply_markup=EMPTY_KB)
     except Exception:
         pass
     await state.update_data(sc_tracks=filtered, sc_resume_back_cb="export_actions", sc_filter_artists=[], sc_original_tracks=None)

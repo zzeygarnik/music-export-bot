@@ -1280,6 +1280,15 @@ body::before{content:'';position:fixed;inset:0;z-index:0;pointer-events:none;
 /* ── HELPERS ─────────────────────────────────────────────── */
 const fmt = n => n == null ? '—' : n.toLocaleString('en');
 const fmtTs = iso => iso ? new Date(iso).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—';
+function escapeHtml(v) {
+  if (v === null || v === undefined) return '';
+  return String(v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function badge(r) {
   if (r==='success') return `<span class="bdg bdg-ok"><span class="bdg-dot"></span>ok</span>`;
@@ -1478,25 +1487,19 @@ function renderRows(tbodyId, events, append=false) {
   const html = events.map(e => {
     const plt = getPlatform(e.action);
     const dotCls = plt==='spotify'?'dot-sp':plt==='sc'?'dot-sc':plt==='yt'?'dot-yt':'dot-ym';
-    const det = isLog ? `<td style="color:var(--dim);font-size:10px">${e.detail||'—'}</td>` : '';
+    const det = isLog ? `<td style="color:var(--dim);font-size:10px">${escapeHtml(e.detail || '—')}</td>` : '';
+    const actLabel = AL[e.action] || e.action || '—';
     return `<tr data-plt="${plt}">
-      <td>${fmtTs(e.ts)}</td>
-      <td class="usr">${e.username?'@'+e.username:'—'}</td>
-      <td class="act"><span class="act-dot ${dotCls}"></span>${AL[e.action]||e.action}</td>
-      <td>${e.track_count!=null?e.track_count:'—'}</td>
+      <td>${escapeHtml(fmtTs(e.ts))}</td>
+      <td class="usr">${e.username ? '@' + escapeHtml(e.username) : '—'}</td>
+      <td class="act"><span class="act-dot ${dotCls}"></span>${escapeHtml(actLabel)}</td>
+      <td>${e.track_count!=null ? escapeHtml(e.track_count) : '—'}</td>
       ${det}
       <td>${badge(e.result)}</td>
     </tr>`;
   }).join('');
   if (append) tbody.insertAdjacentHTML('beforeend', html);
   else        tbody.innerHTML = html;
-}
-
-async function loadTable(source, tbodyId, offset=0, append=false) {
-  const src = source ? `&source=${source}` : '';
-  const data = await apiFetch(`/api/events?limit=15&offset=${offset}${src}`);
-  if (data) renderRows(tbodyId, data, append);
-  return data ? data.length : 0;
 }
 
 /* ── CHART LOADING ───────────────────────────────────────── */
@@ -1767,8 +1770,11 @@ lBtn.addEventListener('click', doLogin);
 lTok.addEventListener('keydown', e=>{ if(e.key==='Enter') doLogin(); });
 lTok.addEventListener('input',  ()=>lErr.classList.remove('on'));
 
-document.getElementById('logout-btn').addEventListener('click', ()=>{
-  window.location.href = '/dashboard/logout';
+document.getElementById('logout-btn').addEventListener('click', async ()=>{
+  try {
+    await fetch('/dashboard/logout', { method: 'POST' });
+  } catch (_) {}
+  window.location.href = '/dashboard/login';
 });
 
 /* ── LOGIN INTERACTIVITY ─────────────────────────────────── */
@@ -1849,21 +1855,21 @@ function _renderNetStatus(d) {
 
   if (d.on_proxy) {
     _netNextCheckAt = d.next_check_in != null ? Date.now() + d.next_check_in * 1000 : null;
-    const proxyHtml = `<code style="font-size:11px">${d.active_proxy || '—'}</code>`;
+    const proxyHtml = `<code style="font-size:11px">${escapeHtml(d.active_proxy || '—')}</code>`;
     body.innerHTML = `
       <div style="display:flex;flex-direction:column;gap:14px;font-family:var(--fm);font-size:11px">
         <div style="display:flex;align-items:center;gap:10px">
           <span style="width:8px;height:8px;border-radius:50%;background:var(--orange);display:inline-block;flex-shrink:0"></span>
           <span style="color:var(--orange);font-weight:600;font-size:12px">Proxy mode — main IP blocked</span>
         </div>
-        <div><span style="color:var(--dim)">Main IP:&nbsp;</span><code style="font-size:11px">${d.main_ip}</code></div>
+        <div><span style="color:var(--dim)">Main IP:&nbsp;</span><code style="font-size:11px">${escapeHtml(d.main_ip || '—')}</code></div>
         <div><span style="color:var(--dim)">Active proxy:&nbsp;</span>${proxyHtml}</div>
         <div><span style="color:var(--dim)">Next main IP check:&nbsp;</span>
           <span id="net-countdown" style="color:var(--text)">
-            ${d.next_check_in != null ? _fmtCountdown(d.next_check_in) : '—'}
+            ${d.next_check_in != null ? escapeHtml(_fmtCountdown(d.next_check_in)) : '—'}
           </span>
         </div>
-        <div style="color:var(--dim);font-size:9px">Check interval: ${Math.round(d.check_interval / 60)} min</div>
+        <div style="color:var(--dim);font-size:9px">Check interval: ${Math.round((d.check_interval || 0) / 60)} min</div>
       </div>`;
 
     if (_netCountdownInterval) clearInterval(_netCountdownInterval);
@@ -1883,7 +1889,7 @@ function _renderNetStatus(d) {
           <span style="width:8px;height:8px;border-radius:50%;background:var(--green);display:inline-block;flex-shrink:0"></span>
           <span style="color:var(--green);font-weight:600;font-size:12px">Main IP — no active ban</span>
         </div>
-        <div><span style="color:var(--dim)">Server IP:&nbsp;</span><code style="font-size:11px">${d.main_ip}</code></div>
+        <div><span style="color:var(--dim)">Server IP:&nbsp;</span><code style="font-size:11px">${escapeHtml(d.main_ip || '—')}</code></div>
       </div>`;
   }
 }
@@ -1956,39 +1962,56 @@ function _renderProxies(data) {
     return `<tr id="proxy-row-${i}">
       <td style="color:var(--dim)">${i + 1}</td>
       <td class="proxy-url-cell">
-        <span class="proxy-spoiler" title="Hover to reveal · Click to copy" onclick="
-          const el=this.querySelector('.proxy-spoiler-text');
-          navigator.clipboard.writeText('${p.url.replace(/'/g,"\\'")}').then(()=>{
-            el.classList.add('copied');
-            setTimeout(()=>el.classList.remove('copied'),1200);
-          });
-        ">
+        <span class="proxy-spoiler" title="Hover to reveal · Click to copy" data-proxy-action="copy" data-idx="${i}">
           <svg class="proxy-spoiler-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
             <path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z"/>
             <circle cx="8" cy="8" r="2"/>
           </svg>
-          <span class="proxy-spoiler-text">${p.url}</span>
+          <span class="proxy-spoiler-text">${escapeHtml(p.url)}</span>
         </span>
       </td>
-      <td style="color:var(--dim);font-size:10px">${_fmtDate(p.added_at)}</td>
-      <td style="color:var(--dim);font-size:10px">${_fmtDate(p.last_test_at)}</td>
-      <td class="proxy-test-result" id="proxy-detail-${i}">${resultText}</td>
+      <td style="color:var(--dim);font-size:10px">${escapeHtml(_fmtDate(p.added_at))}</td>
+      <td style="color:var(--dim);font-size:10px">${escapeHtml(_fmtDate(p.last_test_at))}</td>
+      <td class="proxy-test-result" id="proxy-detail-${i}">${escapeHtml(resultText)}</td>
       <td style="text-align:center">
         <span class="proxy-status">
           <span class="proxy-status-dot ${dotCls}"></span>
-          ${statusLabel}
+          ${escapeHtml(statusLabel)}
         </span>
       </td>
       <td style="text-align:center" id="proxy-use-${i}">${_proxyUsageHtml(p.active_sc, p.active_yt)}</td>
       <td style="text-align:right;white-space:nowrap;display:flex;gap:6px;justify-content:flex-end">
         <button class="p-btn secondary" style="padding:5px 10px;font-size:8px"
-          onclick="testProxy(${i})" id="proxy-test-btn-${i}">Test</button>
+          data-proxy-action="test" data-idx="${i}" id="proxy-test-btn-${i}">Test</button>
         <button class="p-btn danger" style="padding:5px 10px;font-size:8px"
-          onclick="deleteProxy(${i})">Del</button>
+          data-proxy-action="delete" data-idx="${i}">Del</button>
       </td>
     </tr>`;
   }).join('');
 }
+
+document.getElementById('proxy-tbody')?.addEventListener('click', e => {
+  const el = e.target.closest('[data-proxy-action]');
+  if (!el) return;
+  const idx = parseInt(el.dataset.idx, 10);
+  if (Number.isNaN(idx)) return;
+  const action = el.dataset.proxyAction;
+  if (action === 'copy') {
+    const url = _proxies[idx]?.url;
+    if (!url) return;
+    const textEl = el.querySelector('.proxy-spoiler-text');
+    navigator.clipboard.writeText(url).then(() => {
+      if (textEl) {
+        textEl.classList.add('copied');
+        setTimeout(() => textEl.classList.remove('copied'), 1200);
+      }
+    }).catch(() => {});
+  } else if (action === 'test') {
+    testProxy(idx);
+  } else if (action === 'delete') {
+    deleteProxy(idx);
+  }
+});
 
 async function loadProxies() {
   const data = await apiFetch('/api/proxies');
@@ -2132,13 +2155,13 @@ async function loadUsers() {
     if (u.is_banned)    statusBadge += `<span class="bdg bdg-err" style="margin-right:4px"><span class="bdg-dot"></span>banned</span>`;
     if (u.in_whitelist) statusBadge += `<span class="bdg bdg-ok"><span class="bdg-dot"></span>whitelist</span>`;
     if (!u.is_banned && !u.in_whitelist) statusBadge = `<span style="color:var(--dim);font-size:10px;font-family:var(--fm)">—</span>`;
-    const uname = u.username ? `@${u.username}` : '—';
+    const uname = u.username ? `@${escapeHtml(u.username)}` : '—';
     return `<tr>
       <td style="font-family:var(--fm);font-size:11px">${uname}</td>
-      <td>${fmt(u.tracks_total)}</td>
-      <td>${u.tracks_today > 0 ? `<b style="color:var(--green)">${fmt(u.tracks_today)}</b>` : '—'}</td>
-      <td style="font-size:11px;color:var(--muted)">${fmtTs(u.last_seen)}</td>
-      <td style="font-size:11px;color:var(--dim)">${fmtTs(u.first_seen)}</td>
+      <td>${escapeHtml(fmt(u.tracks_total))}</td>
+      <td>${u.tracks_today > 0 ? `<b style="color:var(--green)">${escapeHtml(fmt(u.tracks_today))}</b>` : '—'}</td>
+      <td style="font-size:11px;color:var(--muted)">${escapeHtml(fmtTs(u.last_seen))}</td>
+      <td style="font-size:11px;color:var(--dim)">${escapeHtml(fmtTs(u.first_seen))}</td>
       <td>${statusBadge}</td>
     </tr>`;
   }).join('');
@@ -2214,23 +2237,31 @@ async function loadBans() {
   if (empty) empty.style.display = 'none';
 
   tbody.innerHTML = data.map(u => {
-    const name = u.username ? `@${u.username}` : '—';
+    const name = u.username ? `@${escapeHtml(u.username)}` : '—';
     const ts   = u.banned_at ? new Date(u.banned_at).toLocaleString('ru-RU', {
       timeZone:'Europe/Moscow', day:'2-digit', month:'2-digit',
       hour:'2-digit', minute:'2-digit'
     }) : '—';
+    const uid = escapeHtml(u.user_id);
     return `<tr>
-      <td style="font-family:var(--fm);font-size:10px;color:var(--dim)">${u.user_id}</td>
+      <td style="font-family:var(--fm);font-size:10px;color:var(--dim)">${uid}</td>
       <td style="font-family:var(--fm);font-size:11px">${name}</td>
-      <td style="font-size:10px;color:var(--muted)">${ts}</td>
-      <td style="font-size:10px;color:var(--dim)">${u.reason || '—'}</td>
+      <td style="font-size:10px;color:var(--muted)">${escapeHtml(ts)}</td>
+      <td style="font-size:10px;color:var(--dim)">${escapeHtml(u.reason || '—')}</td>
       <td style="text-align:right">
         <button class="mod-action-btn ok" style="padding:4px 10px;font-size:8px"
-          onclick="unbanUser(${u.user_id})">Unban</button>
+          data-ban-action="unban" data-uid="${uid}">Unban</button>
       </td>
     </tr>`;
   }).join('');
 }
+
+document.getElementById('tbl-bans')?.addEventListener('click', e => {
+  const btn = e.target.closest('[data-ban-action="unban"]');
+  if (!btn) return;
+  const uid = parseInt(btn.dataset.uid, 10);
+  if (!Number.isNaN(uid)) unbanUser(uid);
+});
 
 async function unbanUser(userId) {
   if (!confirm(`Unban user ID ${userId}?`)) return;
@@ -2300,25 +2331,36 @@ async function loadBatchRequests() {
   if (empty) empty.style.display = 'none';
 
   tbody.innerHTML = data.map(r => {
-    const name = r.username ? `@${r.username}` : '—';
+    const name = r.username ? `@${escapeHtml(r.username)}` : '—';
     const ts   = r.created_at ? new Date(r.created_at).toLocaleString('ru-RU', {
       timeZone:'Europe/Moscow', day:'2-digit', month:'2-digit',
       hour:'2-digit', minute:'2-digit'
     }) : '—';
+    const rid = escapeHtml(r.id);
     return `<tr>
-      <td style="font-family:var(--fm);font-size:10px;color:var(--dim)">${r.id}</td>
-      <td style="font-family:var(--fm);font-size:10px;color:var(--dim)">${r.user_id}</td>
+      <td style="font-family:var(--fm);font-size:10px;color:var(--dim)">${rid}</td>
+      <td style="font-family:var(--fm);font-size:10px;color:var(--dim)">${escapeHtml(r.user_id)}</td>
       <td style="font-family:var(--fm);font-size:11px">${name}</td>
-      <td style="font-size:10px;color:var(--muted)">${ts}</td>
+      <td style="font-size:10px;color:var(--muted)">${escapeHtml(ts)}</td>
       <td style="text-align:center;display:flex;gap:6px;justify-content:center;padding:6px">
         <button class="mod-action-btn ok" style="padding:4px 10px;font-size:8px"
-          onclick="resolveBatchReq(${r.id},'approve')">Approve</button>
+          data-req-action="approve" data-req-id="${rid}">Approve</button>
         <button class="mod-action-btn danger" style="padding:4px 10px;font-size:8px"
-          onclick="resolveBatchReq(${r.id},'reject')">Reject</button>
+          data-req-action="reject" data-req-id="${rid}">Reject</button>
       </td>
     </tr>`;
   }).join('');
 }
+
+document.getElementById('tbl-batch-req')?.addEventListener('click', e => {
+  const btn = e.target.closest('[data-req-action]');
+  if (!btn) return;
+  const reqId = parseInt(btn.dataset.reqId, 10);
+  const action = btn.dataset.reqAction;
+  if (!Number.isNaN(reqId) && (action === 'approve' || action === 'reject')) {
+    resolveBatchReq(reqId, action);
+  }
+});
 
 async function resolveBatchReq(reqId, action) {
   const label = action === 'approve' ? 'Approve' : 'Reject';
@@ -2351,22 +2393,30 @@ async function loadBatchWhitelist() {
   if (empty) empty.style.display = 'none';
 
   tbody.innerHTML = data.map(u => {
-    const name = u.username ? `@${u.username}` : '—';
+    const name = u.username ? `@${escapeHtml(u.username)}` : '—';
     const ts   = u.added_at ? new Date(u.added_at).toLocaleString('ru-RU', {
       timeZone:'Europe/Moscow', day:'2-digit', month:'2-digit',
       hour:'2-digit', minute:'2-digit'
     }) : '—';
+    const uid = escapeHtml(u.user_id);
     return `<tr>
-      <td style="font-family:var(--fm);font-size:10px;color:var(--dim)">${u.user_id}</td>
+      <td style="font-family:var(--fm);font-size:10px;color:var(--dim)">${uid}</td>
       <td style="font-family:var(--fm);font-size:11px">${name}</td>
-      <td style="font-size:10px;color:var(--muted)">${ts}</td>
+      <td style="font-size:10px;color:var(--muted)">${escapeHtml(ts)}</td>
       <td style="text-align:right">
         <button class="mod-action-btn danger" style="padding:4px 10px;font-size:8px"
-          onclick="removeBatchWl(${u.user_id})">Remove</button>
+          data-wl-action="remove" data-uid="${uid}">Remove</button>
       </td>
     </tr>`;
   }).join('');
 }
+
+document.getElementById('tbl-batch-wl')?.addEventListener('click', e => {
+  const btn = e.target.closest('[data-wl-action="remove"]');
+  if (!btn) return;
+  const uid = parseInt(btn.dataset.uid, 10);
+  if (!Number.isNaN(uid)) removeBatchWl(uid);
+});
 
 async function removeBatchWl(userId) {
   if (!confirm(`Remove user ID ${userId} from batch whitelist?`)) return;
@@ -2454,7 +2504,7 @@ async function loadSystem() {
   const redRows = document.getElementById('sys-redis-rows');
   if (redRows) {
     if (red.error) {
-      redRows.innerHTML = `<div class="sys-row"><span class="sys-key">Status</span><span class="sys-val" style="color:var(--red)">Error: ${red.error}</span></div>`;
+      redRows.innerHTML = `<div class="sys-row"><span class="sys-key">Status</span><span class="sys-val" style="color:var(--red)">Error: ${escapeHtml(red.error)}</span></div>`;
     } else {
       const hits   = red.keyspace_hits   || 0;
       const misses = red.keyspace_misses || 0;
@@ -2469,7 +2519,7 @@ async function loadSystem() {
         ['Cache Hit Rate', hitRate],
       ];
       redRows.innerHTML = rows.map(([k,v]) =>
-        `<div class="sys-row"><span class="sys-key">${k}</span><span class="sys-val">${v}</span></div>`
+        `<div class="sys-row"><span class="sys-key">${escapeHtml(k)}</span><span class="sys-val">${escapeHtml(v)}</span></div>`
       ).join('');
     }
   }
@@ -2479,9 +2529,9 @@ async function loadSystem() {
   if (tableBody && db.tables) {
     tableBody.innerHTML = db.tables.map(t =>
       `<tr>
-        <td>${t.name}</td>
-        <td style="text-align:right;color:var(--muted)">${fmt(t.rows)}</td>
-        <td style="text-align:right;color:var(--dim)">${_fmtBytes(t.size_bytes)}</td>
+        <td>${escapeHtml(t.name)}</td>
+        <td style="text-align:right;color:var(--muted)">${escapeHtml(fmt(t.rows))}</td>
+        <td style="text-align:right;color:var(--dim)">${escapeHtml(_fmtBytes(t.size_bytes))}</td>
       </tr>`
     ).join('') || '<tr><td colspan="3" class="no-data">No tables found</td></tr>';
   }
@@ -2534,7 +2584,7 @@ async function loadCache() {
   tbody.innerHTML = rows.map(r => {
     const dt = r.cached_at ? new Date(r.cached_at).toLocaleString('ru-RU') : '—';
     const srcLabel = r.source === 'sc' ? 'SC' : r.source === 'yt' ? 'YT' : r.source || '?';
-    return `<tr><td>${r.artist||'—'}</td><td>${r.title||'—'}</td><td style="color:var(--muted)">${srcLabel}</td><td style="color:var(--dim);font-size:9px">${dt}</td></tr>`;
+    return `<tr><td>${escapeHtml(r.artist || '—')}</td><td>${escapeHtml(r.title || '—')}</td><td style="color:var(--muted)">${escapeHtml(srcLabel)}</td><td style="color:var(--dim);font-size:9px">${escapeHtml(dt)}</td></tr>`;
   }).join('');
 }
 
@@ -2550,10 +2600,10 @@ async function loadRenames(append = false) {
     const user = r.username ? `@${r.username}` : '—';
     tbody.insertAdjacentHTML('beforeend', `
       <tr>
-        <td style="white-space:nowrap">${_fmtMsk(r.ts)}</td>
-        <td>${user}</td>
-        <td style="color:var(--muted)">${origLabel}</td>
-        <td><b>${newLabel}</b></td>
+        <td style="white-space:nowrap">${escapeHtml(_fmtMsk(r.ts))}</td>
+        <td>${escapeHtml(user)}</td>
+        <td style="color:var(--muted)">${escapeHtml(origLabel)}</td>
+        <td><b>${escapeHtml(newLabel)}</b></td>
       </tr>`);
   });
   renamesOffset += data.length;

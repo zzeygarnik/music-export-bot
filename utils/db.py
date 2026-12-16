@@ -18,6 +18,15 @@ async def init_pool(dsn: str) -> None:
     log.info("PostgreSQL pool initialized (asyncpg)")
 
 
+async def close_pool() -> None:
+    global _pool
+    if _pool is not None:
+        pool = _pool
+        _pool = None
+        await pool.close()
+        log.info("PostgreSQL pool closed")
+
+
 async def _create_tables() -> None:
     async with _pool.acquire() as conn:
         await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
@@ -149,6 +158,14 @@ async def _create_tables() -> None:
         await conn.execute("ALTER TABLE user_track_history ADD COLUMN IF NOT EXISTS custom_artist TEXT")
         await conn.execute("ALTER TABLE user_track_history ADD COLUMN IF NOT EXISTS custom_cover_path TEXT")
         await conn.execute("ALTER TABLE user_track_history ADD COLUMN IF NOT EXISTS object_key TEXT")
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS user_track_history_file_idx
+            ON user_track_history (file_id)
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS user_track_history_user_file_idx
+            ON user_track_history (user_id, file_id)
+        """)
 
 
 async def save_track_to_history(
@@ -159,15 +176,36 @@ async def save_track_to_history(
     source: str = '',
     duration: int | None = None,
     thumb_id: str | None = None,
+    *,
+    message_id: int | None = None,
+    object_key: str | None = None,
 ) -> None:
     try:
         async with _pool.acquire() as conn:
             await conn.execute("""
-                INSERT INTO user_track_history (user_id, file_id, artist, title, source, duration, thumb_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
-            """, user_id, file_id, artist, title, source, duration, thumb_id)
+                INSERT INTO user_track_history
+                    (user_id, file_id, artist, title, source, duration, thumb_id, message_id, object_key)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            """, user_id, file_id, artist, title, source, duration, thumb_id, message_id, object_key)
     except Exception as e:
         log.warning("save_track_to_history failed: %s", e)
+
+
+async def user_owns_file(user_id: int, file_id: str) -> bool:
+    """Return True if user_id has a track history entry referencing file_id (as audio or thumb)."""
+    if not file_id:
+        return False
+    try:
+        async with _pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT 1 FROM user_track_history "
+                "WHERE user_id = $1 AND (file_id = $2 OR thumb_id = $2) LIMIT 1",
+                user_id, file_id,
+            )
+            return row is not None
+    except Exception as e:
+        log.warning("user_owns_file check failed: %s", e)
+        return False
 
 
 async def count_uploaded_since(user_id: int, since_iso: str) -> int:
@@ -953,7 +991,7 @@ async def get_events_dashboard(limit: int = 50, source: str = "", offset: int = 
     """Events for the dashboard with source/username filtering and datetime serialization."""
     _SOURCE_FILTERS = {
         "ym":      "('export_liked','export_playlist','export_by_link','export_filtered')",
-        "spotify": "('spotify_export',)",
+        "spotify": "('spotify_export')",
         "sc":      "('sc_search','yt_search','sc_batch')",
     }
     try:

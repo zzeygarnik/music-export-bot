@@ -1,9 +1,11 @@
 import asyncio
+import glob
 import logging
 import os
 import re
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 
 from config import settings
@@ -288,12 +290,20 @@ async def search_youtube(query: str, max_results: int = 5) -> list[SCResult]:
     return await asyncio.to_thread(_search_sync, query, max_results, "yt")
 
 
+def _cleanup_download_artifacts(output_template: str) -> None:
+    """Remove any audio, .part, remux, or cover files produced for output_template."""
+    for p in glob.glob(f"{output_template}*"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 async def download(url: str, user_id: int) -> tuple[str, dict]:
     """Download audio from url, return (file_path, metadata). Retries once on failure."""
     last_exc: Exception | None = None
     for attempt in range(2):
-        ts = int(time.time())
-        output_template = f"/tmp/sc_{user_id}_{ts}"
+        output_template = f"/tmp/sc_{user_id}_{uuid.uuid4().hex[:12]}"
         try:
             ext, meta = await asyncio.to_thread(_download_sync, url, output_template)
             path = f"{output_template}.{ext}"
@@ -302,9 +312,14 @@ async def download(url: str, user_id: int) -> tuple[str, dict]:
             cover_path = await _embed_cover_async(path, thumbnail_url)
             meta["cover_path"] = cover_path
             return path, meta
+        except asyncio.CancelledError:
+            _cleanup_download_artifacts(output_template)
+            raise
         except SCBanError:
+            _cleanup_download_artifacts(output_template)
             raise  # don't retry ban errors — proxy rotation logic handles retries
         except Exception as e:
+            _cleanup_download_artifacts(output_template)
             last_exc = e
             if attempt == 0:
                 log.warning("Download attempt 1 failed url=%s: %s — retrying in 3s", url, e)
@@ -504,7 +519,7 @@ def resize_for_telegram_sync(image_bytes: bytes) -> bytes:
 
 
 def _check_main_ip_sync() -> bool:
-    """Probe SoundCloud via main IP (no proxy). Returns True if not banned."""
+    """Probe SoundCloud via main IP (no proxy). Returns True only if search succeeds without ban."""
     import yt_dlp
     ban_logger = _BanCapturingLogger()
     opts = {
@@ -518,10 +533,14 @@ def _check_main_ip_sync() -> bool:
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.extract_info("scsearch1:test", download=False)
-    except Exception:
-        pass
-    return not ban_logger.has_ban()
+            info = ydl.extract_info("scsearch1:test", download=False)
+    except Exception as exc:
+        log.warning("SC main IP probe failed with exception: %s", exc)
+        return False
+    if ban_logger.has_ban() or not info:
+        return False
+    entries = [e for e in (info.get("entries") or []) if e]
+    return bool(entries)
 
 
 async def check_main_ip() -> bool:

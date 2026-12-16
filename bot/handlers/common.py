@@ -10,6 +10,7 @@ from rapidfuzz import fuzz
 from config import settings
 from utils import db
 from bot.tracker import set_active_msg
+from web.security import mask_proxy_url
 
 log = logging.getLogger(__name__)
 
@@ -417,12 +418,12 @@ def get_network_status() -> dict:
     return {
         "on_proxy": on_proxy,
         "main_ip": get_server_ip_label(),
-        "active_proxy": active_proxy,
+        "active_proxy": mask_proxy_url(active_proxy) if active_proxy else None,
         "recovery_running": recovery_running,
         "next_check_in": next_check_in,
         "check_interval": MAIN_IP_CHECK_INTERVAL_SEC,
         "yt_on_proxy": yt_on_proxy,
-        "yt_active_proxy": yt_active_proxy,
+        "yt_active_proxy": mask_proxy_url(yt_active_proxy) if yt_active_proxy else None,
     }
 
 
@@ -456,14 +457,14 @@ async def _recovery_check_loop(bot) -> None:
             _sc_proxy_index = -1
             sc_downloader.set_active_proxy("")
             asyncio.create_task(db.set_proxy_state("sc", None))
-            log.info("SC main IP recovery: main IP unblocked, switched back from %s", old_proxy)
+            log.info("SC main IP recovery: main IP unblocked, switched back from %s", mask_proxy_url(old_proxy))
 
         if settings.ADMIN_ID:
             try:
                 await bot.send_message(
                     settings.ADMIN_ID,
                     f"✅ <b>SC: основной IP разблокирован</b>\n\n"
-                    f"Прокси <code>{old_proxy}</code> больше не нужен.\n"
+                    f"Прокси <code>{mask_proxy_url(old_proxy)}</code> больше не нужен.\n"
                     f"Возвращаюсь на основной IP сервера.",
                     parse_mode="HTML",
                 )
@@ -533,14 +534,14 @@ async def rotate_sc_proxy(bot) -> bool:
             new_proxy = _sc_proxies[0]
             sc_downloader.set_active_proxy(new_proxy)
             asyncio.create_task(db.set_proxy_state("sc", new_proxy))
-            log.warning("SC proxy rotation: main IP → proxy[0] = %s", new_proxy)
+            log.warning("SC proxy rotation: main IP → proxy[0] = %s", mask_proxy_url(new_proxy))
             if settings.ADMIN_ID:
                 try:
                     await bot.send_message(
                         settings.ADMIN_ID,
                         f"⚠️ <b>SC: скачивание с {server_ip} не удалось</b>\n\n"
                         f"Похоже на бан по IP. Подключаю прокси:\n"
-                        f"<code>{new_proxy}</code>",
+                        f"<code>{mask_proxy_url(new_proxy)}</code>",
                         parse_mode="HTML",
                     )
                 except Exception as exc:
@@ -556,15 +557,15 @@ async def rotate_sc_proxy(bot) -> bool:
             new_proxy = _sc_proxies[next_index]
             sc_downloader.set_active_proxy(new_proxy)
             asyncio.create_task(db.set_proxy_state("sc", new_proxy))
-            log.warning("SC proxy rotation: proxy[%d] → proxy[%d] = %s", old_index, next_index, new_proxy)
+            log.warning("SC proxy rotation: proxy[%d] → proxy[%d] = %s", old_index, next_index, mask_proxy_url(new_proxy))
             if settings.ADMIN_ID:
                 try:
                     await bot.send_message(
                         settings.ADMIN_ID,
                         f"⚠️ <b>SC: прокси перестал работать</b>\n\n"
-                        f"<code>{old_proxy}</code> — ошибка (бан?)\n\n"
+                        f"<code>{mask_proxy_url(old_proxy)}</code> — ошибка (бан?)\n\n"
                         f"Переключаю на следующее прокси:\n"
-                        f"<code>{new_proxy}</code>",
+                        f"<code>{mask_proxy_url(new_proxy)}</code>",
                         parse_mode="HTML",
                     )
                 except Exception as exc:
@@ -586,7 +587,7 @@ async def rotate_sc_proxy(bot) -> bool:
                     await bot.send_message(
                         settings.ADMIN_ID,
                         f"🔴 <b>SC: все прокси исчерпаны</b>\n\n"
-                        f"<code>{old_proxy}</code> — тоже не работает.\n\n"
+                        f"<code>{mask_proxy_url(old_proxy)}</code> — тоже не работает.\n\n"
                         f"Возвращаюсь к {server_ip}.\n"
                         f"Скачивание с SC может быть недоступно.\n\n"
                         f"Дальнейшие попытки приостановлены на {_CIRCUIT_COOLDOWN // 60} мин, "
@@ -668,7 +669,7 @@ async def rotate_yt_proxy(bot) -> bool:
 
         sc_same = (next_idx == _sc_proxy_index)
         sc_note = " (тот же прокси что и SC — свободных не осталось)" if sc_same else ""
-        log.warning("YT proxy rotation: main IP → proxy[%d] = %s%s", next_idx, new_proxy,
+        log.warning("YT proxy rotation: main IP → proxy[%d] = %s%s", next_idx, mask_proxy_url(new_proxy),
                     " [shared with SC]" if sc_same else "")
 
         if settings.ADMIN_ID:
@@ -677,7 +678,7 @@ async def rotate_yt_proxy(bot) -> bool:
                     await bot.send_message(
                         settings.ADMIN_ID,
                         f"⚠️ <b>YouTube: подключаю прокси</b>\n\n"
-                        f"<code>{new_proxy}</code>{sc_note}",
+                        f"<code>{mask_proxy_url(new_proxy)}</code>{sc_note}",
                         parse_mode="HTML",
                     )
                 else:
@@ -685,7 +686,7 @@ async def rotate_yt_proxy(bot) -> bool:
                     await bot.send_message(
                         settings.ADMIN_ID,
                         f"⚠️ <b>YouTube: прокси сменился</b>\n\n"
-                        f"<code>{old_proxy}</code> → <code>{new_proxy}</code>{sc_note}",
+                        f"<code>{mask_proxy_url(old_proxy)}</code> → <code>{mask_proxy_url(new_proxy)}</code>{sc_note}",
                         parse_mode="HTML",
                     )
             except Exception as exc:
@@ -899,10 +900,16 @@ async def log_track_sent(
     source: str = '',
     duration: int | None = None,
     thumb_id: str | None = None,
+    *,
+    message_id: int | None = None,
+    object_key: str | None = None,
 ) -> None:
     """Fire-and-forget: save sent track to user history for Mini App player."""
     try:
-        await db.save_track_to_history(user_id, file_id, artist, title, source, duration, thumb_id)
+        await db.save_track_to_history(
+            user_id, file_id, artist, title, source, duration, thumb_id,
+            message_id=message_id, object_key=object_key,
+        )
     except Exception as e:
         log.warning("log_track_sent failed: %s", e)
 

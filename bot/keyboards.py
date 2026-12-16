@@ -1,5 +1,8 @@
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
+# Explicit empty keyboard — aiogram drops reply_markup=None, leaving old buttons intact.
+EMPTY_KB = InlineKeyboardMarkup(inline_keyboard=[])
+
 _DEV_CHANNEL_URL = "https://t.me/zgarnik"
 
 _YM_OAUTH_URL = (

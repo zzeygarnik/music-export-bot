@@ -13,6 +13,7 @@ from bot.states import ImportFlow
 from bot.handlers.common import log_track_sent
 from config import settings
 from utils import db
+from web.security import authenticate_player_request, validate_tg_init_data
 
 router = Router()
 log = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ log = logging.getLogger(__name__)
 # Checked by audio_tag_router to redirect audio that arrives
 # with a mismatched FSM StorageKey (e.g. forwarded album messages).
 importing_users: set[int] = set()
+_import_minio_uploading: set[str] = set()
 
 _ALLOWED_AUDIO_MIME = {'audio/mpeg', 'audio/ogg', 'audio/mp3', 'audio/x-mp3', 'audio/m4a', 'audio/aac'}
 _ALLOWED_AUDIO_EXT  = {'.mp3', '.ogg', '.m4a', '.flac', '.wav', '.aac', '.opus'}
@@ -34,6 +36,9 @@ def _stop_keyboard() -> InlineKeyboardMarkup:
 
 async def _upload_to_minio_bg(file_id: str, bot) -> None:
     """Download audio from Telegram and cache in MinIO so the first playback hits the fast-path."""
+    if file_id in _import_minio_uploading:
+        return
+    _import_minio_uploading.add(file_id)
     import tempfile
     import os as _os
     from utils import s3 as _s3
@@ -52,6 +57,7 @@ async def _upload_to_minio_bg(file_id: str, bot) -> None:
     except Exception as _e:
         log.warning("_upload_to_minio_bg failed file_id=...%s: %s", file_id[-8:], _e)
     finally:
+        _import_minio_uploading.discard(file_id)
         if _tmp_path:
             try:
                 _os.unlink(_tmp_path)
@@ -93,18 +99,27 @@ async def _save_imported_audio(message, state_storage=None) -> None:
     # Dedup: two webhook sources (cloud + local bot-api) deliver same update with different update_ids.
     # Redis SETNX is atomic — only the first concurrent delivery wins.
     try:
-        import redis.asyncio as _aioredis
-        _redis = _aioredis.from_url(settings.REDIS_URL, decode_responses=True)
         _dedup_key = f"import_dedup:{user_id}:{file_id[-20:]}"
-        _is_new = await _redis.set(_dedup_key, "1", nx=True, ex=5)
-        await _redis.aclose()
+        _shared_redis = getattr(state_storage, "redis", None)
+        if _shared_redis is not None:
+            _is_new = await _shared_redis.set(_dedup_key, "1", nx=True, ex=5)
+        else:
+            import redis.asyncio as _aioredis
+            _redis = _aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            try:
+                _is_new = await _redis.set(_dedup_key, "1", nx=True, ex=5)
+            finally:
+                await _redis.aclose()
         if not _is_new:
             log.info("_save_imported_audio skip dup: user=%s fid=...%s", user_id, file_id[-8:])
             return
     except Exception as _e:
         log.warning("_save_imported_audio redis dedup failed: %s", _e)
 
-    await log_track_sent(user_id, file_id, artist, title, 'upload', duration, thumb_id)
+    await log_track_sent(
+        user_id, file_id, artist, title, 'upload', duration, thumb_id,
+        message_id=message.message_id,
+    )
     log.info("_save_imported_audio saved: user=%s file_id=%s title=%s", user_id, file_id[:20], title)
 
     # Pre-warm MinIO cache so first playback in Mini App is instant.
@@ -121,7 +136,7 @@ async def _save_imported_audio(message, state_storage=None) -> None:
             _cover_path = _covers_dir / _cover_fname
             if not _cover_path.exists():
                 _tok = settings.BOT_TOKEN
-                async with _aiohttp.ClientSession() as _sess:
+                async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=20)) as _sess:
                     async with _sess.get(
                         f"https://api.telegram.org/bot{_tok}/getFile",
                         params={"file_id": thumb_id},
@@ -133,7 +148,8 @@ async def _save_imported_audio(message, state_storage=None) -> None:
                             f"https://api.telegram.org/file/bot{_tok}/{_fpath}"
                         ) as _r2:
                             if _r2.status == 200:
-                                _cover_path.write_bytes(await _r2.read())
+                                _cover_bytes = await _r2.read()
+                                await asyncio.to_thread(_cover_path.write_bytes, _cover_bytes)
             await db.update_track_custom_meta(user_id, file_id, custom_cover_path=_cover_fname)
             log.info("_save_imported_audio cover saved: %s", _cover_fname)
         except Exception as _ce:
@@ -164,35 +180,14 @@ async def _save_imported_audio(message, state_storage=None) -> None:
         log.warning("_save_imported_audio counter update failed: %s", e)
 
 
-def _validate_init_data(init_data: str) -> int | None:
-    """Validate Telegram WebApp initData HMAC. Returns user_id or None."""
-    import hashlib, hmac as _hmac, json as _json
-    from urllib.parse import parse_qsl
-    try:
-        params = dict(parse_qsl(init_data, strict_parsing=True))
-        hash_value = params.pop("hash", None)
-        if not hash_value:
-            return None
-        data_check = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
-        secret = _hmac.new(b"WebAppData", settings.BOT_TOKEN.encode(), hashlib.sha256).digest()
-        computed = _hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
-        if not _hmac.compare_digest(computed, hash_value):
-            return None
-        user = _json.loads(params.get("user", "{}"))
-        uid = user.get("id")
-        return int(uid) if uid else None
-    except Exception as e:
-        log.warning("_validate_init_data error: %s", e)
-        return None
+_validate_init_data = validate_tg_init_data
 
 
 async def _api_player_import_start(request: _web.Request) -> _web.Response:
     """POST /api/player/import/start — activate ImportFlow FSM for the Mini App user."""
-    init_data = request.headers.get("X-Tg-Init-Data", "")
-    user_id = _validate_init_data(init_data)
-    if not user_id:
-        return _web.Response(status=401, text='{"error":"unauthorized"}',
-                             content_type="application/json")
+    user_id, err = await authenticate_player_request(request, allow_query_tma=False)
+    if err is not None:
+        return err
     bot = request.app["bot"]
     storage = request.app.get("storage")
     if storage is None:
@@ -274,4 +269,5 @@ async def stop_import(call: CallbackQuery, state: FSMContext) -> None:
     await call.message.edit_text(
         f"✅ <b>Импорт завершён.</b> Добавлено треков: {count}.",
         parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
     )

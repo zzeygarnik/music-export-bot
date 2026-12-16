@@ -14,7 +14,7 @@ from aiogram.types import (
 from bot.states import AdminFlow
 from config import settings
 from utils import db
-from bot.keyboards import admin_batch_request_keyboard, batch_access_pending_keyboard
+from bot.keyboards import EMPTY_KB, admin_batch_request_keyboard, batch_access_pending_keyboard
 from bot.tracker import set_active_msg
 from . import common as _hcommon
 
@@ -464,7 +464,7 @@ async def on_sc_disable(call: CallbackQuery) -> None:
     _hcommon.sc_downloads_enabled = False
     await call.answer("SC выключен для пользователей.", show_alert=True)
     try:
-        await call.message.edit_reply_markup(reply_markup=None)
+        await call.message.edit_reply_markup(reply_markup=EMPTY_KB)
     except Exception:
         pass
 

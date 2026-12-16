@@ -4,7 +4,7 @@ import dataclasses
 import logging
 import os
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timezone
 from html import escape
 import re
@@ -17,6 +17,7 @@ from aiogram.fsm.context import FSMContext
 from bot.message_context import load_message_context, save_message_context
 from bot.states import AudioTagFlow, ExportFlow, SCSearchFlow, SCBatchFlow, YMShareFlow, SpotifyFlow
 from bot.keyboards import (
+    EMPTY_KB,
     service_keyboard,
     start_keyboard,
     sc_menu_keyboard,
@@ -115,6 +116,8 @@ _BATCH_OPTIONS_BACK = InlineKeyboardMarkup(inline_keyboard=[[
 # ── Parallel batch download ───────────────────────────────────────────────────
 # How many tracks to download simultaneously within a single batch session.
 _BATCH_INNER_CONCURRENCY = 2
+# Maximum number of track fetch tasks prefetched ahead of the currently sending track.
+_BATCH_PREFETCH = 4
 _batch_progress_ids: dict[int, int] = {}
 
 
@@ -302,7 +305,7 @@ async def on_batch_start_approve(call: CallbackQuery) -> None:
     target_id = pending["user_id"]
     await call.answer("Разрешено")
     try:
-        await call.message.edit_text(call.message.text + "\n\n✅ Разрешено.", reply_markup=None)
+        await call.message.edit_text(call.message.text + "\n\n✅ Разрешено.", reply_markup=EMPTY_KB)
     except Exception:
         pass
     try:
@@ -330,7 +333,7 @@ async def on_batch_start_deny(call: CallbackQuery) -> None:
     target_id = pending["user_id"]
     await call.answer("Отклонено")
     try:
-        await call.message.edit_text(call.message.text + "\n\n🚫 Отклонено.", reply_markup=None)
+        await call.message.edit_text(call.message.text + "\n\n🚫 Отклонено.", reply_markup=EMPTY_KB)
     except Exception:
         pass
     try:
@@ -465,7 +468,7 @@ async def on_sc_batch_from_ym(call: CallbackQuery, state: FSMContext) -> None:
         return
 
     try:
-        await call.message.edit_reply_markup(reply_markup=None)
+        await call.message.edit_reply_markup(reply_markup=EMPTY_KB)
     except Exception:
         pass
 
@@ -897,7 +900,10 @@ async def on_chat_song_pick(call: CallbackQuery, state: FSMContext) -> None:
             await call.answer("😔 Ничего не найдено.", show_alert=True)
         return
     await call.answer()
-    await call.message.edit_reply_markup(reply_markup=None)
+    try:
+        await call.message.edit_reply_markup(reply_markup=EMPTY_KB)
+    except Exception:
+        pass
     await _sc_download_and_send(
         call.message, state, SCResult(**selected), user_id, return_to_menu=False,
         username=username, source=provider, search_context=saved["context"], skip_cache=True,
@@ -1902,9 +1908,12 @@ async def _sc_download_and_send(
             await remember_delivered_track(
                 state, sent_msg, search_context or {}, entry.get("source_url", ""), cached_file_id,
             )
-            asyncio.create_task(log_track_sent(user_id, cached_file_id, disp_artist, disp_title, source,
+            asyncio.create_task(log_track_sent(
+                user_id, cached_file_id, disp_artist, disp_title, source,
                 (sent_msg.audio.duration if sent_msg and sent_msg.audio else None) or result.duration,
-                sent_msg.audio.thumbnail.file_id if sent_msg and sent_msg.audio and sent_msg.audio.thumbnail else None))
+                sent_msg.audio.thumbnail.file_id if sent_msg and sent_msg.audio and sent_msg.audio.thumbnail else None,
+                message_id=sent_msg.message_id if sent_msg else None,
+            ))
             await log_event(user_id, username, event_action, "success",
                       track_count=1, detail=f"{disp_artist} — {disp_title}")
             try:
@@ -1979,13 +1988,6 @@ async def _sc_download_and_send(
             )
         ) or None
 
-    # Upload to MinIO (MD5 dedup)
-    _s3_key: str | None = None
-    try:
-        _s3_key = await _s3.upload_if_needed(path)
-    except Exception as _s3_err:
-        log.warning("S3 upload failed path=%r: %s", path, _s3_err)
-
     try:
         await msg.edit_text(
             f"⏳ Выгружаю трек: <b>{escape(disp_artist)} — {escape(disp_title)}</b>…",
@@ -1997,9 +1999,17 @@ async def _sc_download_and_send(
     try:
         actual_dur = meta.get("duration") or result.duration or None
         if expected_duration and not is_duration_compatible(expected_duration, actual_dur, provider=source):
-            await msg.edit_text("😔 Ничего не найдено.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[]))
+            await msg.edit_text("😔 Ничего не найдено.", reply_markup=EMPTY_KB)
             return
-        sent_msg = await msg.answer_audio(
+
+        async def _upload_s3_safe() -> str | None:
+            try:
+                return await _s3.upload_if_needed(path)
+            except Exception as _s3_err:
+                log.warning("S3 upload failed path=%r: %s", path, _s3_err)
+                return None
+
+        send_coro = msg.answer_audio(
             audio=FSInputFile(path, filename=f"{disp_artist} - {disp_title}.mp3"),
             title=canonical_title or meta.get("title") or result.title,
             performer=canonical_artist or meta.get("artist") or result.artist,
@@ -2007,6 +2017,15 @@ async def _sc_download_and_send(
             thumbnail=FSInputFile(cover_path) if cover_path else None,
             reply_markup=track_feedback_keyboard(cache_key) if cache_key else None,
         )
+        # Run Telegram send and MinIO upload concurrently (both only read `path`).
+        send_res, _s3_key = await asyncio.gather(send_coro, _upload_s3_safe(), return_exceptions=True)
+        if isinstance(_s3_key, BaseException):
+            log.warning("S3 upload task error path=%r: %s", path, _s3_key)
+            _s3_key = None
+        if isinstance(send_res, BaseException):
+            raise send_res
+        sent_msg = send_res
+
         if sent_msg and sent_msg.audio and cache_key and is_duration_compatible(expected_duration, actual_dur, provider=source):
             await save_cached_file_id(
                 cache_key,
@@ -2022,12 +2041,14 @@ async def _sc_download_and_send(
             await remember_delivered_track(
                 state, sent_msg, search_context or {}, result.url, sent_msg.audio.file_id,
             )
-        if _s3_key and sent_msg and sent_msg.audio:
-            asyncio.create_task(save_object_key(sent_msg.audio.file_id, _s3_key))
         if sent_msg and sent_msg.audio:
-            asyncio.create_task(log_track_sent(user_id, sent_msg.audio.file_id, disp_artist, disp_title, source,
+            asyncio.create_task(log_track_sent(
+                user_id, sent_msg.audio.file_id, disp_artist, disp_title, source,
                 meta.get("duration") or result.duration,
-                sent_msg.audio.thumbnail.file_id if sent_msg.audio.thumbnail else None))
+                sent_msg.audio.thumbnail.file_id if sent_msg.audio.thumbnail else None,
+                message_id=sent_msg.message_id,
+                object_key=_s3_key,
+            ))
         await log_event(user_id, username, event_action, "success",
                   track_count=1, detail=f"{disp_artist} — {disp_title}")
         try:
@@ -2068,7 +2089,7 @@ async def _send_as_zip(
     try:
         await msg.edit_text(
             f"📦 Создаю архив ({len(tracks)} треков)…",
-            reply_markup=None,
+            reply_markup=EMPTY_KB,
         )
     except Exception:
         pass
@@ -2129,28 +2150,33 @@ async def _run_batch_download(
     })
 
     # Per-batch semaphore: limits concurrent real downloads within this session.
-    # Cache hits bypass it (just a DB lookup), so the pipeline keeps flowing:
-    # while we send track N to Telegram, track N+2 is already downloading.
+    # Sliding prefetch window caps both concurrent DB cache lookups and /tmp usage
+    # while keeping the pipeline full in playlist order.
     dl_sem = asyncio.Semaphore(_BATCH_INNER_CONCURRENCY)
     track_slice = tracks[start_idx:]
+    prefetch_window: deque[tuple[dict, asyncio.Task]] = deque()
+    next_to_spawn = 0
 
-    # Launch all fetch tasks upfront; tasks that can't acquire dl_sem wait in
-    # the background.  We await them below in original playlist order, so sends
-    # are always in order even though downloads overlap.
-    all_tasks = [
-        asyncio.create_task(_fetch_track(t, user_id, progress_msg.bot, dl_sem=dl_sem, skip_cache=zip_mode))
-        for t in track_slice
-    ]
+    def _fill_prefetch_window() -> None:
+        nonlocal next_to_spawn
+        while next_to_spawn < len(track_slice) and len(prefetch_window) < _BATCH_PREFETCH:
+            t = track_slice[next_to_spawn]
+            prefetch_window.append((
+                t,
+                asyncio.create_task(_fetch_track(t, user_id, progress_msg.bot, dl_sem=dl_sem, skip_cache=zip_mode)),
+            ))
+            next_to_spawn += 1
+
+    _fill_prefetch_window()
 
     try:
-        for task_idx, (track, task) in enumerate(zip(track_slice, all_tasks)):
+        for task_idx in range(len(track_slice)):
             i = start_idx + task_idx + 1  # 1-based position in full track list
 
             if cancel_event.is_set():
-                for remaining in all_tasks[task_idx:]:
-                    remaining.cancel()
-                await asyncio.gather(*all_tasks[task_idx:], return_exceptions=True)
                 break
+
+            track, task = prefetch_window.popleft()
 
             artist = (track.get("artist") or "").strip()
             title  = (track.get("title")  or "").strip()
@@ -2183,6 +2209,7 @@ async def _run_batch_download(
                 log.warning("SC batch _fetch_track TIMEOUT '%s — %s'", artist, title)
                 not_found.append(f"{artist} — {title}")
                 failed_tracks.append(track)
+                _fill_prefetch_window()
                 continue
             except asyncio.CancelledError:
                 break
@@ -2190,7 +2217,9 @@ async def _run_batch_download(
                 log.warning("SC batch _fetch_track exception '%s — %s': %s", artist, title, e)
                 not_found.append(f"{artist} — {title}")
                 failed_tracks.append(track)
+                _fill_prefetch_window()
                 continue
+            _fill_prefetch_window()
 
             sc_error_count += r.sc_errors
             yt_error_count += r.yt_errors
@@ -2233,9 +2262,12 @@ async def _run_batch_download(
                                 state, sent_msg, {"artist": artist, "title": title, "duration": track.get("duration")},
                                 r.source_url, r.cached_file_id,
                             )
-                        asyncio.create_task(log_track_sent(user_id, r.cached_file_id, r.artist, r.title, "sc",
+                        asyncio.create_task(log_track_sent(
+                            user_id, r.cached_file_id, r.artist, r.title, "sc",
                             sent_msg.audio.duration if sent_msg and sent_msg.audio else r.duration,
-                            sent_msg.audio.thumbnail.file_id if sent_msg and sent_msg.audio and sent_msg.audio.thumbnail else None))
+                            sent_msg.audio.thumbnail.file_id if sent_msg and sent_msg.audio and sent_msg.audio.thumbnail else None,
+                            message_id=sent_msg.message_id if sent_msg else None,
+                        ))
                         downloaded_count += 1
                         cache_hits_count += 1
                         try:
@@ -2305,11 +2337,13 @@ async def _run_batch_download(
                                 state, sent_msg, {"artist": artist, "title": title, "duration": track.get("duration")},
                                 r.source_url, sent_msg.audio.file_id,
                             )
-                        asyncio.create_task(log_track_sent(user_id, sent_msg.audio.file_id, r.artist, r.title, "sc",
+                        asyncio.create_task(log_track_sent(
+                            user_id, sent_msg.audio.file_id, r.artist, r.title, "sc",
                             r.meta.get("duration") or r.duration,
-                            sent_msg.audio.thumbnail.file_id if sent_msg.audio.thumbnail else None))
-                    if _s3_key_batch and sent_msg and sent_msg.audio:
-                        asyncio.create_task(save_object_key(sent_msg.audio.file_id, _s3_key_batch))
+                            sent_msg.audio.thumbnail.file_id if sent_msg.audio.thumbnail else None,
+                            message_id=sent_msg.message_id,
+                            object_key=_s3_key_batch,
+                        ))
                 except Exception as e:
                     log.warning("SC batch send_audio failed '%s — %s': %s", r.artist, r.title, e)
                     not_found.append(f"{r.artist} — {r.title}")
@@ -2338,13 +2372,28 @@ async def _run_batch_download(
         # ── ZIP mode: build archive and send ─────────────────────────────────────
         if zip_mode and zip_collected:
             await _send_as_zip(progress_msg, zip_collected)
-            for _, _, _zp in zip_collected:
-                try:
-                    os.remove(_zp)
-                except OSError:
-                    pass
 
     finally:
+        # Cancel any remaining prefetched tasks and remove any unsent temp files.
+        remaining_tasks = [t for _, t in prefetch_window]
+        for pt in remaining_tasks:
+            if not pt.done():
+                pt.cancel()
+        if remaining_tasks:
+            window_results = await asyncio.gather(*remaining_tasks, return_exceptions=True)
+            for res in window_results:
+                if isinstance(res, _TrackFetchResult):
+                    for p in (res.path, res.cover_path):
+                        if p:
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+        for _, _, _zp in zip_collected:
+            try:
+                os.remove(_zp)
+            except OSError:
+                pass
         _cancel_events.pop(user_id, None)
         _batch_progress_ids.pop(user_id, None)
         _batch_semaphore.release()
@@ -2429,7 +2478,7 @@ async def on_bad_track(call: CallbackQuery, state: FSMContext) -> None:
     file_id = saved.get("cache_file_id") or getattr(audio, "file_id", None)
     deleted = await delete_cached_by_hash(key_hash, file_id) if file_id else None
     try:
-        await call.message.edit_reply_markup(reply_markup=None)
+        await call.message.edit_reply_markup(reply_markup=EMPTY_KB)
     except Exception:
         pass
 

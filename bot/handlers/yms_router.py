@@ -9,6 +9,7 @@ from rapidfuzz import fuzz
 
 from bot.states import ExportFlow, SCBatchFlow, YMShareFlow
 from bot.keyboards import (
+    EMPTY_KB,
     service_keyboard,
     start_keyboard,
     share_source_keyboard,
@@ -346,7 +347,7 @@ async def on_yms_download_filtered(call: CallbackQuery, state: FSMContext) -> No
         await call.answer("Данные недоступны. Введи /start чтобы начать заново.", show_alert=True)
         return
     try:
-        await call.message.edit_reply_markup(reply_markup=None)
+        await call.message.edit_reply_markup(reply_markup=EMPTY_KB)
     except Exception:
         pass
     await state.update_data(sc_tracks=filtered, sc_resume_back_cb="yms_actions", sc_filter_artists=[], sc_original_tracks=None)
