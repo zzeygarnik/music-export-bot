@@ -359,15 +359,16 @@ async def delete_cached_file_id(cache_key: str) -> None:
         log.warning("track_cache delete failed: %s", e)
 
 
-async def delete_cached_by_hash(key_hash: str) -> dict | None:
-    """Delete track_cache row matching MD5 prefix hash and return deleted metadata."""
+async def delete_cached_by_hash(key_hash: str, file_id: str | None = None) -> dict | None:
+    """Delete the reported cached recording without evicting a newer replacement."""
     try:
         async with _pool.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
                     "DELETE FROM track_cache WHERE LEFT(MD5(cache_key), 16) = $1 "
-                    "RETURNING cache_key, artist, title, source",
-                    key_hash,
+                    "AND ($2::text IS NULL OR file_id = $2) "
+                    "RETURNING cache_key, artist, title, source, provider, source_url, duration",
+                    key_hash, file_id,
                 )
                 return dict(row) if row else None
     except Exception as e:

@@ -18,6 +18,12 @@ _ETERNAL_CALLBACK_PREFIXES = (
     # Post-tagging choice buttons — FSM already cleared, no active flow to protect
     "audio_tag:tag_another", "audio_tag:to_menu",
     "bt:",
+    "song:pick:",
+    "collection:",
+    "url:audio",
+    "sc:stop",
+    "sc:retry_batch",
+    "batch_start:approve:", "batch_start:deny:",
 )
 
 

@@ -9,18 +9,19 @@ from aiogram.types import Message, CallbackQuery, FSInputFile, BufferedInputFile
 from aiogram.fsm.context import FSMContext
 from aiogram.filters import StateFilter
 
-from bot.states import AudioTagFlow
+from bot.states import AudioTagFlow, ExportFlow, SCSearchFlow
 from bot.keyboards import (
     audio_tag_cancel_keyboard,
     audio_tag_field_keyboard,
     audio_tag_back_to_selection_keyboard,
     audio_tag_done_keyboard,
     service_keyboard,
+    start_keyboard,
 )
 from bot.tracker import set_active_msg
 from utils import db
 from core.sc_downloader import resize_for_telegram_sync
-from .common import log_track_sent
+from .common import _START_TEXT, log_track_sent
 import asyncio
 
 router = Router()
@@ -406,7 +407,7 @@ async def audio_tag_entry(call: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(StateFilter(AudioTagFlow.waiting_for_audio), F.data == "audio_tag:cancel")
 async def audio_tag_cancel_waiting(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    await call.message.edit_text("Выбери действие:", reply_markup=service_keyboard())
+    await call.message.edit_text(_START_TEXT, parse_mode="HTML", reply_markup=start_keyboard())
     set_active_msg(call.message.chat.id, call.message.message_id)
     await call.answer()
 
@@ -435,7 +436,13 @@ async def handle_audio_in_flow(message: Message, state: FSMContext) -> None:
 
 # ── Audio received out of the blue (any other state) ─────────────────────────
 
-@router.message(F.audio | (F.document & F.document.mime_type.in_(_AUDIO_MIME)))
+@router.message(
+    StateFilter(None, ExportFlow.choosing_service, AudioTagFlow.waiting_for_field_selection,
+                SCSearchFlow.sc_menu, SCSearchFlow.sc_search_results, SCSearchFlow.yt_search_results,
+                SCSearchFlow.sc_cache_results),
+    F.chat.type == "private",
+    F.audio | (F.document & F.document.mime_type.in_(_AUDIO_MIME)),
+)
 async def handle_audio_received(message: Message, state: FSMContext) -> None:
     # Redirect to import flow if user is currently importing
     if message.from_user:
@@ -465,7 +472,7 @@ async def handle_audio_received(message: Message, state: FSMContext) -> None:
 @router.callback_query(StateFilter(AudioTagFlow.waiting_for_field_selection), F.data == "audio_tag:cancel")
 async def audio_tag_cancel_selection(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    await call.message.edit_text("Выбери действие:", reply_markup=service_keyboard())
+    await call.message.edit_text(_START_TEXT, parse_mode="HTML", reply_markup=start_keyboard())
     set_active_msg(call.message.chat.id, call.message.message_id)
     await call.answer()
 
@@ -615,6 +622,6 @@ async def audio_tag_another(call: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data == "audio_tag:to_menu")
 async def audio_tag_to_menu(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    await call.message.edit_text("Выбери действие:", reply_markup=service_keyboard())
+    await call.message.edit_text(_START_TEXT, parse_mode="HTML", reply_markup=start_keyboard())
     set_active_msg(call.message.chat.id, call.message.message_id)
     await call.answer()

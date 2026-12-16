@@ -1,6 +1,7 @@
 """Smart URL router — intercepts YM/Spotify links in any state and offers actions."""
 import re
 import logging
+from html import escape
 
 from aiogram import Router, F
 from aiogram.filters import Filter
@@ -8,6 +9,7 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from aiogram.fsm.context import FSMContext
 
 from bot.keyboards import service_keyboard, sc_menu_keyboard
+from bot.message_context import load_message_context, save_message_context
 from bot.states import (
     SCSearchFlow, SCBatchFlow,
     ExportFlow,
@@ -17,7 +19,7 @@ from bot.states import (
     VKSearchFlow,
 )
 from bot.tracker import set_active_msg
-from .common import _get_user_info
+from .common import _get_user_info, _parse_ym_share
 
 router = Router()
 log = logging.getLogger(__name__)
@@ -44,11 +46,11 @@ _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r'(?:www\.)?deezer\.com/(?:[a-z]{2}/)?album/\d+'), "deezer_album"),
     (re.compile(r'(?:www\.)?deezer\.com/(?:[a-z]{2}/)?playlist/\d+'), "deezer_playlist"),
     # YouTube (video / shorts / playlist links → direct download)
+    (re.compile(r'(?:https?://)?music\.youtube\.com/watch[^\s]+'), "yt_music"),
     (re.compile(r'(?:https?://)?(?:www\.)?youtube\.com/watch[^\s]+'), "yt_video"),
     (re.compile(r'(?:https?://)?(?:www\.)?youtube\.com/shorts/[^\s]+'), "yt_video"),
     (re.compile(r'(?:https?://)?(?:www\.|music\.)?youtube\.com/playlist[^\s]+'), "yt_playlist"),
     (re.compile(r'(?:https?://)?youtu\.be/[^\s]+'), "yt_video"),
-    (re.compile(r'(?:https?://)?music\.youtube\.com/watch[^\s]+'), "yt_video"),
     # SoundCloud / Bandcamp / Audiomack (track or album/playlist → direct yt-dlp download)
     (re.compile(r'(?:https?://)?(?:www\.|on\.)?soundcloud\.com/[^\s]+'), "sc_url"),
     (re.compile(r'(?:https?://)?[a-z0-9-]+\.bandcamp\.com/(?:track|album)/[^\s]+'), "bandcamp_url"),
@@ -77,44 +79,46 @@ _TYPE_LABELS = {
 
 # States where the bot itself is waiting for text input — don't intercept there
 _SKIP_STATES: set[str] = {
-    str(YMShareFlow.token),
-    str(YMShareFlow.waiting),
-    str(YMShareFlow.filter_input),
-    str(YMShareFlow.seek_input),
-    str(SpotifyFlow.playlist_waiting),
-    str(SpotifyFlow.auth_waiting),
-    str(SpotifyFlow.filter_input),
-    str(SCSearchFlow.sc_search_query),
-    str(SCSearchFlow.yt_search_query),
-    str(SCSearchFlow.sc_url_input),
-    str(SCBatchFlow.sc_ym_token),
-    str(SCBatchFlow.sc_resume_input),
-    str(SCBatchFlow.filter_input),
-    str(ExportFlow.waiting_for_link),
-    str(ExportFlow.waiting_for_token),
-    str(ExportFlow.filter_input),
-    str(AudioTagFlow.waiting_for_audio),
-    str(AudioTagFlow.waiting_for_title),
-    str(AudioTagFlow.waiting_for_artist),
-    str(AudioTagFlow.waiting_for_cover),
-    str(AudioTagFlow.waiting_for_field_selection),
-    str(VKSearchFlow.vk_search_query),
+    YMShareFlow.token.state,
+    YMShareFlow.waiting.state,
+    YMShareFlow.filter_input.state,
+    YMShareFlow.seek_input.state,
+    SpotifyFlow.playlist_waiting.state,
+    SpotifyFlow.auth_waiting.state,
+    SpotifyFlow.filter_input.state,
+    SCSearchFlow.sc_search_query.state,
+    SCSearchFlow.yt_search_query.state,
+    SCSearchFlow.sc_url_input.state,
+    SCBatchFlow.sc_ym_token.state,
+    SCBatchFlow.sc_resume_input.state,
+    SCBatchFlow.filter_input.state,
+    ExportFlow.waiting_for_link.state,
+    ExportFlow.waiting_for_token.state,
+    ExportFlow.filter_input.state,
+    AudioTagFlow.waiting_for_audio.state,
+    AudioTagFlow.waiting_for_title.state,
+    AudioTagFlow.waiting_for_artist.state,
+    AudioTagFlow.waiting_for_cover.state,
+    VKSearchFlow.vk_search_query.state,
 }
 
 
 def _detect(text: str) -> tuple[str, str] | None:
     """Return (url_type, matched_url) or None."""
+    if "/iframe/playlist/" in text and (path := _parse_ym_share(text)):
+        return "ym_playlist", path
     for pattern, url_type in _PATTERNS:
         m = pattern.search(text)
         if m:
-            return url_type, m.group(0)
+            url = m.group(0).rstrip('.,!?);>"\'')
+            return url_type, url if url.startswith(("https://", "http://")) else f"https://{url}"
     return None
 
 
 class _SmartUrlFilter(Filter):
     """Fires only when message contains a detectable URL and bot isn't expecting text input."""
     async def __call__(self, message: Message, state: FSMContext) -> bool:
-        if not message.text:
+        if not message.text or message.chat.type != "private" or message.text.startswith("/"):
             return False
         current = await state.get_state()
         if current in _SKIP_STATES:
@@ -122,41 +126,52 @@ class _SmartUrlFilter(Filter):
         return bool(_detect(message.text))
 
 
-def _action_keyboard(url_type: str) -> InlineKeyboardMarkup:
-    rows = []
-    if url_type in ("ym_album", "ym_playlist"):
-        rows.append([InlineKeyboardButton(text="📥 Загрузить", callback_data="url_detect:load_ym")])
-    elif url_type in ("spotify_album", "spotify_playlist"):
-        rows.append([InlineKeyboardButton(text="📥 Загрузить", callback_data="url_detect:load_spotify")])
-    elif url_type in ("apple_album", "deezer_album", "deezer_playlist"):
-        rows.append([InlineKeyboardButton(text="📥 Загрузить", callback_data="url_detect:load_external")])
-    elif url_type == "deezer_short":
-        rows.append([InlineKeyboardButton(text="📥 Открыть", callback_data="url_detect:load_deezer_short")])
-    elif url_type in ("yt_video", "yt_playlist", "sc_url", "bandcamp_url", "audiomack_url"):
-        rows.append([InlineKeyboardButton(text="📥 Скачать", callback_data="url_detect:download_url")])
-    else:
-        # Single track (Spotify / YM / Apple Music / Deezer) → 1-tap resolve & download
-        rows.append([InlineKeyboardButton(text="📥 Скачать трек", callback_data="url_detect:download_track")])
-        rows.append([InlineKeyboardButton(text="🔍 Найти вручную", callback_data="url_detect:sc_search")])
-    rows.append([InlineKeyboardButton(text="← Отмена", callback_data="url_detect:cancel")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 # ── Message handler ───────────────────────────────────────────────────────────
 
 @router.message(_SmartUrlFilter())
 async def on_url_message(message: Message, state: FSMContext) -> None:
     url_type, url = _detect(message.text)
-    label = _TYPE_LABELS[url_type]
+    if url_type == "yt_video":
+        sent = await message.answer(
+            f"🔗 <b>{_TYPE_LABELS[url_type]}</b>\n\n<code>{escape(url)}</code>",
+            parse_mode="HTML",
+        )
+        await save_message_context(state, "audio-url", sent.message_id, {"url": url})
+        await sent.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Скачать аудио", callback_data="url:audio",
+                                 icon_custom_emoji_id="6039802767931871481"),
+        ]]))
+        return
 
-    await state.update_data(url_detected=url, url_detected_type=url_type)
+    status = await message.answer("⏳ Загружаю…")
+    user_id, username = _get_user_info(message)
+    if url_type in {"ym_playlist", "ym_album"}:
+        from .yms_router import load_ym_url
+        await load_ym_url(status, state, _parse_ym_share(url) or url, user_id, username, prompt_for_token=True)
+    elif url_type in {"spotify_playlist", "spotify_album"}:
+        from .spotify_router import load_spotify_url
+        await load_spotify_url(status, state, url, user_id, username)
+    elif url_type in {"apple_album", "deezer_album", "deezer_playlist"}:
+        await _start_external_collection(message, state, url, status)
+    elif url_type == "deezer_short":
+        await _open_deezer_short(message, state, url, status)
+    elif url_type in {"ym_track", "spotify_track", "apple_track", "deezer_track"}:
+        await _search_link_track(message, state, url, status)
+    else:
+        await _handle_direct_url(message, state, url, status)
 
-    sent = await message.answer(
-        f"🔗 <b>{label}</b>\n\n<code>{url}</code>\n\nЧто сделать?",
-        parse_mode="HTML",
-        reply_markup=_action_keyboard(url_type),
+
+@router.callback_query(F.data == "url:audio")
+async def on_audio_url_button(call: CallbackQuery, state: FSMContext) -> None:
+    saved = await load_message_context(state, "audio-url", call.message.message_id)
+    if not saved:
+        await call.answer("Ссылка не найдена. Пришли снова.", show_alert=True)
+        return
+    await call.answer()
+    status = await call.message.edit_text(
+        "⏳ Получаю информацию по ссылке…", reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
     )
-    set_active_msg(message.chat.id, sent.message_id)
+    await _handle_direct_url(call, state, saved["url"], status)
 
 
 # ── Callbacks ─────────────────────────────────────────────────────────────────
@@ -216,11 +231,6 @@ async def on_url_yt_search(call: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "url_detect:download_url")
 async def on_url_download(call: CallbackQuery, state: FSMContext) -> None:
-    from .sc_router import _sc_download_and_send  # lazy — avoids circular import
-    from .common import extract_yt_url_info_with_proxy_rotation
-    from core import sc_downloader
-
-    user_id, username = _get_user_info(call)
     data = await state.get_data()
     url = data.get("url_detected", "")
     if not url:
@@ -229,7 +239,18 @@ async def on_url_download(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
 
     status_msg = await call.message.edit_text("⏳ Получаю информацию по ссылке…")
-    set_active_msg(user_id, status_msg.message_id)
+    await _handle_direct_url(call, state, url, status_msg)
+
+
+async def _handle_direct_url(event: Message | CallbackQuery, state: FSMContext, url: str, status_msg: Message) -> None:
+    from .sc_router import _sc_download_and_send
+    from .common import extract_yt_url_info_with_proxy_rotation
+    from .collection_router import show_collection
+    from core import sc_downloader
+
+    user_id, username = _get_user_info(event)
+    if not url.startswith(("https://", "http://")):
+        url = f"https://{url}"
 
     async def _on_geo_block():
         await status_msg.edit_text(
@@ -240,7 +261,7 @@ async def on_url_download(call: CallbackQuery, state: FSMContext) -> None:
     try:
         if sc_downloader._is_youtube_url(url):
             info = await extract_yt_url_info_with_proxy_rotation(
-                url, call.bot, on_geo_block=_on_geo_block
+                url, event.bot, on_geo_block=_on_geo_block
             )
         else:
             info = await sc_downloader.extract_url_info(url)
@@ -256,12 +277,15 @@ async def on_url_download(call: CallbackQuery, state: FSMContext) -> None:
     if info["type"] == "track":
         result = info["result"]
         await status_msg.edit_text(
-            f"⏳ Скачиваю: <b>{result.artist} — {result.title}</b>…",
+            f"⏳ Скачиваю: <b>{escape(result.artist)} — {escape(result.title)}</b>…",
             parse_mode="HTML",
         )
-        source = "yt" if sc_downloader._is_youtube_url(url) else "sc"
+        source = "yt" if sc_downloader._is_youtube_url(url) else ("sc" if sc_downloader._is_soundcloud_url(url) else "direct")
         await _sc_download_and_send(status_msg, state, result, user_id,
-                                    return_to_menu=True, username=username, source=source)
+                                    return_to_menu=False, username=username, source=source,
+                                    search_context={"artist": result.artist, "title": result.title,
+                                                    "duration": result.duration},
+                                    require_source_url=True)
     else:
         # playlist/album — hand off to sc batch flow
         entries = info["entries"]
@@ -269,194 +293,94 @@ async def on_url_download(call: CallbackQuery, state: FSMContext) -> None:
         if not entries:
             await status_msg.edit_text("😔 Плейлист пуст или не удалось загрузить треки.")
             return
-        tracks = [{"url": e.url, "artist": e.artist, "title": e.title} for e in entries]
-        await state.update_data(sc_tracks=tracks, sc_resume_back_cb="sc_menu",
-                                sc_filter_artists=[], sc_original_tracks=None)
-        from bot.keyboards import sc_resume_keyboard
-        await status_msg.edit_text(
-            f"📥 Найдено <b>{len(tracks)}</b> треков в плейлисте «{title}».\n\nС какого трека начать?",
-            parse_mode="HTML",
-            reply_markup=sc_resume_keyboard(),
+        tracks = [{"url": e.url, "artist": e.artist, "title": e.title, "duration": e.duration} for e in entries]
+        source = next(
+            (name for host, name in (
+                ("soundcloud.com", "SoundCloud"), ("bandcamp.com", "Bandcamp"), ("audiomack.com", "Audiomack"),
+            ) if host in url), "YouTube",
         )
-        await state.set_state(SCBatchFlow.sc_resume_choice)
-
-
-async def _download_resolved_track(call: CallbackQuery, state: FSMContext, track: dict, status_msg) -> None:
-    """Download and deliver a single metadata-resolved track using TrackResolver."""
-    import asyncio
-    import os
-    from aiogram.types import FSInputFile
-    from bot.keyboards import sc_after_download_keyboard, sc_cancel_keyboard, track_feedback_keyboard
-    from core.resolver import default_resolver, is_duration_compatible
-    from utils import s3 as _s3
-    from utils.db import delete_cached_file_id, save_cached_file_id, save_object_key
-    from utils.event_log import log_event
-    from .common import log_track_sent
-
-    user_id, username = _get_user_info(call)
-    artist = (track.get("artist") or "").strip()
-    title = (track.get("title") or "").strip()
-
-    await status_msg.edit_text(
-        f"⏳ Ищу и скачиваю: <b>{artist} — {title}</b>…",
-        parse_mode="HTML",
-    )
-
-    res = await default_resolver.resolve_for_batch(
-        track, user_id, call.bot, dl_sem=asyncio.Semaphore(1)
-    )
-    if res.not_found:
-        await status_msg.edit_text(
-            f"😔 Не удалось найти <b>{artist} — {title}</b>.",
-            parse_mode="HTML",
-            reply_markup=sc_cancel_keyboard(),
-        )
-        return
-
-    if res.cached_file_id:
-        try:
-            sent_msg = await status_msg.answer_audio(
-                audio=res.cached_file_id,
-                title=title,
-                performer=artist,
-                reply_markup=track_feedback_keyboard(res.cache_key) if res.cache_key else None,
-            )
-            asyncio.create_task(log_track_sent(
-                user_id, res.cached_file_id, artist, title, "url",
-                (sent_msg.audio.duration if sent_msg and sent_msg.audio else None) or res.duration,
-                sent_msg.audio.thumbnail.file_id if sent_msg and sent_msg.audio and sent_msg.audio.thumbnail else None,
-            ))
-            await log_event(user_id, username, "url_track", "success", track_count=1, detail=f"{artist} — {title} [cache]")
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
-            done_msg = await status_msg.answer("✅ Готово! Скачать ещё?", reply_markup=sc_after_download_keyboard())
-            set_active_msg(status_msg.chat.id, done_msg.message_id)
-            await state.set_state(SCSearchFlow.sc_menu)
-            return
-        except Exception:
-            if res.cache_key:
-                await delete_cached_file_id(res.cache_key)
-            res = await default_resolver.resolve_for_batch(
-                track, user_id, call.bot, dl_sem=asyncio.Semaphore(1), skip_cache=True
-            )
-            if res.not_found or not res.path:
-                await status_msg.edit_text("❌ Не удалось скачать трек.", reply_markup=sc_cancel_keyboard())
-                return
-
-    s3_key: str | None = None
-    if res.path:
-        try:
-            s3_key = await _s3.upload_if_needed(res.path)
-        except Exception:
-            pass
-
-    actual_dur = res.meta.get("duration") or res.duration or None
-    try:
-        sent_msg = await status_msg.answer_audio(
-            audio=FSInputFile(res.path, filename=f"{artist} - {title}.mp3"),
-            title=title or res.meta.get("title"),
-            performer=artist or res.meta.get("artist"),
-            duration=actual_dur,
-            thumbnail=FSInputFile(res.cover_path) if res.cover_path else None,
-            reply_markup=track_feedback_keyboard(res.cache_key) if res.cache_key else None,
-        )
-        if sent_msg and sent_msg.audio and res.cache_key and is_duration_compatible(
-            track.get("duration"), actual_dur, provider=res.provider
-        ):
-            await save_cached_file_id(
-                res.cache_key,
-                sent_msg.audio.file_id,
-                "manual",
-                artist=artist,
-                title=title,
-                duration=actual_dur,
-                provider=res.provider,
-                source_url=res.source_url,
-            )
-        if s3_key and sent_msg and sent_msg.audio:
-            asyncio.create_task(save_object_key(sent_msg.audio.file_id, s3_key))
-        if sent_msg and sent_msg.audio:
-            asyncio.create_task(log_track_sent(
-                user_id, sent_msg.audio.file_id, artist, title, res.provider or "url",
-                actual_dur,
-                sent_msg.audio.thumbnail.file_id if sent_msg.audio.thumbnail else None,
-            ))
-        await log_event(user_id, username, "url_track", "success", track_count=1, detail=f"{artist} — {title}")
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-    finally:
-        for p in (res.path, res.cover_path):
-            if p:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-
-    done_msg = await status_msg.answer("✅ Готово! Скачать ещё?", reply_markup=sc_after_download_keyboard())
-    set_active_msg(status_msg.chat.id, done_msg.message_id)
-    await state.set_state(SCSearchFlow.sc_menu)
+        await show_collection(status_msg, state, title, tracks, source)
 
 
 @router.callback_query(F.data == "url_detect:download_track")
 async def on_url_download_track(call: CallbackQuery, state: FSMContext) -> None:
-    from core.metadata_resolver import resolve_track_url
-    from bot.keyboards import sc_cancel_keyboard
-
-    user_id, _ = _get_user_info(call)
     data = await state.get_data()
     url = data.get("url_detected", "")
     if not url:
         await call.answer("Ссылка не найдена. Пришли снова.", show_alert=True)
         return
     await call.answer()
+    status = await call.message.edit_text("⏳ Получаю название трека…")
+    await _search_link_track(call, state, url, status)
 
-    status_msg = await call.message.edit_text("⏳ Получаю название трека…")
-    set_active_msg(user_id, status_msg.message_id)
+
+async def _search_link_track(event: Message | CallbackQuery, state: FSMContext, url: str, status: Message) -> None:
+    from core.metadata_resolver import resolve_track_url
+    from core.resolver import default_resolver, is_confident_match, is_duration_compatible
+    from core.sc_downloader import SCResult
+    from utils.db import get_cached_entry
+    from .common import _make_cache_key
+    from .sc_router import _sc_download_and_send, show_chat_choices
+
+    user_id, username = _get_user_info(event)
+    data = await state.get_data()
     try:
         track = await resolve_track_url(url, ym_token=data.get("yms_token", ""))
-    except Exception as e:
-        log.warning("url_router resolve_track_url failed user=%s url=%s: %s", user_id, url, e)
-        await status_msg.edit_text(
+    except Exception as error:
+        log.warning("Track metadata resolution failed for user=%s: %s", user_id, error)
+        await status.edit_text(
             "❌ Не удалось получить информацию о треке. Попробуй найти его по названию.",
-            reply_markup=sc_cancel_keyboard(),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
         )
         return
+    artist, title = track["artist"], track["title"]
+    duration = track.get("duration")
+    context = {"artist": artist, "title": title, "duration": duration}
+    entry = await get_cached_entry(_make_cache_key(artist, title))
+    if entry and entry.get("source_url") and is_duration_compatible(duration, entry.get("duration"), provider=entry.get("provider", "")):
+        result = SCResult(entry["source_url"], title, artist, entry.get("duration") or 0)
+        source = entry.get("provider") or "sc"
+    else:
+        ranked = await default_resolver.search_candidates(
+            f"{artist} {title}", bot=event.bot, artist=artist, title=title, duration=duration,
+        )
+        if not ranked:
+            await status.edit_text(
+                f"😔 Не удалось найти <b>{escape(artist)} — {escape(title)}</b>.",
+                parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+            )
+            return
+        if not is_confident_match(ranked, artist, title, duration):
+            heading = f"«<b>{escape(artist)} — {escape(title)}</b>»"
+            if len(ranked) > 1:
+                heading = f"Нашёл несколько вариантов по запросу {heading}"
+            await show_chat_choices(status, state, ranked, context, heading)
+            return
+        _, source, result = ranked[0]
+    await _sc_download_and_send(
+        status, state, result, user_id, return_to_menu=False, username=username, source=source,
+        canonical_artist=artist, canonical_title=title, canonical_cover_url=track.get("cover_url", ""),
+        search_context=context, expected_duration=duration,
+    )
 
-    await _download_resolved_track(call, state, track, status_msg)
 
-
-async def _start_external_collection(call: CallbackQuery, state: FSMContext, url: str, status_msg) -> None:
+async def _start_external_collection(event: Message | CallbackQuery, state: FSMContext, url: str, status_msg) -> None:
     from core.metadata_resolver import resolve_collection_url
-    from bot.keyboards import sc_cancel_keyboard, sc_resume_keyboard
+    from .collection_router import show_collection
 
     try:
         title, tracks = await resolve_collection_url(url)
     except Exception as e:
-        log.warning("url_router external collection failed user=%s url=%s: %s", call.from_user.id, url, e)
+        log.warning("url_router external collection failed user=%s url=%s: %s", event.from_user.id, url, e)
         await status_msg.edit_text(
             "❌ Не удалось загрузить треклист. Проверь ссылку и попробуй ещё раз.",
-            reply_markup=sc_cancel_keyboard(),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
         )
         return
     if not tracks:
-        await status_msg.edit_text("😔 Плейлист или альбом пуст.", reply_markup=sc_cancel_keyboard())
+        await status_msg.edit_text("😔 Плейлист или альбом пуст.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[]))
         return
-    await state.update_data(
-        sc_tracks=tracks,
-        sc_resume_back_cb="sc_menu",
-        sc_filter_artists=[],
-        sc_original_tracks=None,
-    )
-    await status_msg.edit_text(
-        f"📥 Загружено <b>{len(tracks)}</b> треков из «{title}».\n\nС какого трека начать?",
-        parse_mode="HTML",
-        reply_markup=sc_resume_keyboard(),
-    )
-    await state.set_state(SCBatchFlow.sc_resume_choice)
+    await show_collection(status_msg, state, title, tracks, "Apple Music" if "music.apple.com" in url else "Deezer")
 
 
 @router.callback_query(F.data == "url_detect:load_external")
@@ -475,10 +399,6 @@ async def on_url_load_external(call: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "url_detect:load_deezer_short")
 async def on_url_deezer_short(call: CallbackQuery, state: FSMContext) -> None:
-    import asyncio
-    from core.metadata_resolver import _resolve_redirect_sync, _normalize_url, resolve_track_url
-    from bot.keyboards import sc_cancel_keyboard
-
     user_id, _ = _get_user_info(call)
     data = await state.get_data()
     url = data.get("url_detected", "")
@@ -488,17 +408,23 @@ async def on_url_deezer_short(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
     status_msg = await call.message.edit_text("⏳ Открываю ссылку Deezer…")
     set_active_msg(user_id, status_msg.message_id)
+    await _open_deezer_short(call, state, url, status_msg)
+
+
+async def _open_deezer_short(event: Message | CallbackQuery, state: FSMContext, url: str, status_msg: Message) -> None:
+    import asyncio
+    from core.metadata_resolver import _resolve_redirect_sync, _normalize_url
+
     try:
         resolved = await asyncio.to_thread(_resolve_redirect_sync, _normalize_url(url))
     except Exception as e:
         log.warning("deezer_short redirect failed url=%s: %s", url, e)
-        await status_msg.edit_text("❌ Не удалось открыть ссылку Deezer.", reply_markup=sc_cancel_keyboard())
+        await status_msg.edit_text("❌ Не удалось открыть ссылку Deezer.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[]))
         return
     if "/track/" in resolved:
-        track = await resolve_track_url(resolved)
-        await _download_resolved_track(call, state, track, status_msg)
+        await _search_link_track(event, state, resolved, status_msg)
     else:
-        await _start_external_collection(call, state, resolved, status_msg)
+        await _start_external_collection(event, state, resolved, status_msg)
 
 
 @router.callback_query(F.data == "url_detect:cancel")

@@ -1889,7 +1889,7 @@ async def main() -> None:
     dp.include_router(router)
 
     await bot.set_my_commands([
-        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="start", description="Как пользоваться без меню"),
         BotCommand(command="faq", description="FAQ и обратная связь"),
         BotCommand(command="mystats", description="Моя статистика"),
     ])

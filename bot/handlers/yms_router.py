@@ -3,13 +3,14 @@ import logging
 
 import aiofiles
 from aiogram import Router, F
-from aiogram.types import Message, CallbackQuery, BufferedInputFile
+from aiogram.types import Message, CallbackQuery, BufferedInputFile, InlineKeyboardMarkup
 from aiogram.fsm.context import FSMContext
 from rapidfuzz import fuzz
 
 from bot.states import ExportFlow, SCBatchFlow, YMShareFlow
 from bot.keyboards import (
     service_keyboard,
+    start_keyboard,
     share_source_keyboard,
     ym_share_token_keyboard,
     ym_share_cancel_keyboard,
@@ -31,10 +32,13 @@ from .common import (
     _parse_ym_share,
     _cancel_events,
     _YMS_INPUT_TEXT,
+    _TOKEN_GUIDE,
+    _ym_library_tokens,
     _show_batch_access_page,
 )
 from bot.tracker import set_active_msg
 from .sc_router import _run_batch_download, _try_start_or_queue
+from .collection_router import show_collection
 
 router = Router()
 log = logging.getLogger(__name__)
@@ -65,6 +69,12 @@ async def on_yms_token(message: Message, state: FSMContext) -> None:
         return
 
     await log_event(user_id, username, "auth_ok", "success")
+    pending_url = (await state.get_data()).get("pending_yms_url")
+    if pending_url:
+        await state.update_data(pending_yms_url=None)
+        await state.set_state(None)
+        await load_ym_url(status_msg, state, pending_url, user_id, username, token_override=token)
+        return
     await state.update_data(yms_token=token)
     await status_msg.edit_text(
         _YMS_INPUT_TEXT,
@@ -81,35 +91,44 @@ async def load_ym_url(
     url: str,
     user_id: int,
     username: str | None,
+    *,
+    prompt_for_token: bool = False,
+    token_override: str = "",
 ) -> bool:
     """Load a YM album/playlist URL into state. Edits status_msg with result. Returns True on success."""
+    url = _parse_ym_share(url) or url
     data = await state.get_data()
-    token = settings.YM_BOT_TOKEN or data.get("yms_token", "")
+    personal_token = (
+        token_override or data.get("yms_token") or _ym_library_tokens.get(user_id)
+        or data.get("token") or ""
+    )
+    token = personal_token or settings.YM_BOT_TOKEN
     try:
         title, tracks = await YandexMusicSource(token).get_playlist_by_url(url)
-    except ValueError as e:
-        log.warning("YMShare load ValueError user=%s url=%s: %s", user_id, url[:80], e)
-        await status_msg.edit_text(f"❌ {e}", parse_mode="HTML", reply_markup=ym_share_cancel_keyboard())
-        return False
     except Exception as e:
-        log.exception("YMShare load failed user=%s url=%s: %s", user_id, url[:80], e)
+        log.warning("YMShare load failed user=%s error=%s", user_id, type(e).__name__)
+        title, tracks = "", []
+    if not tracks:
+        if prompt_for_token and not personal_token and await state.get_state() in {
+            None, ExportFlow.choosing_service.state,
+        }:
+            await state.update_data(pending_yms_url=url)
+            await state.set_state(YMShareFlow.token)
+            await status_msg.edit_text(
+                _TOKEN_GUIDE, parse_mode="HTML", disable_web_page_preview=True,
+                reply_markup=ym_share_token_keyboard(),
+            )
+            set_active_msg(user_id, status_msg.message_id)
+            return False
         await status_msg.edit_text(
-            "❌ Не удалось загрузить плейлист. Проверь ссылку и попробуй ещё раз.",
-            reply_markup=ym_share_cancel_keyboard(),
+            "😔 Плейлист пуст или недоступен.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
         )
         return False
-    if not tracks:
-        await status_msg.edit_text("😔 Плейлист пуст или недоступен.", reply_markup=ym_share_cancel_keyboard())
-        return False
     await log_event(user_id, username, "yms_load", "success", track_count=len(tracks), detail=title)
-    await state.update_data(yms_tracks=tracks, yms_playlist_title=title, yms_filter_artists=[], yms_filtered_tracks=None)
-    safe_title = title[:50] if title else "Плейлист"
-    await status_msg.edit_text(
-        f'✅ Загружено <b>«{safe_title}»</b> — {len(tracks)} треков.\n\nЧто делаем?',
-        parse_mode="HTML",
-        reply_markup=ym_share_actions_keyboard(),
-    )
-    await state.set_state(YMShareFlow.actions)
+    await show_collection(status_msg, state, title or "Плейлист", tracks, "Яндекс Музыка")
+    if await state.get_state() == YMShareFlow.waiting.state:
+        await state.set_state(None)
     return True
 
 
@@ -194,6 +213,14 @@ async def on_yms_back_to_input(call: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "yms:cancel")
 async def on_yms_cancel(call: CallbackQuery, state: FSMContext) -> None:
+    if (await state.get_data()).get("pending_yms_url"):
+        from .common import _START_TEXT
+        await state.update_data(pending_yms_url=None)
+        await state.set_state(None)
+        await call.message.edit_text(
+            _START_TEXT, parse_mode="HTML", reply_markup=start_keyboard(),
+        )
+        return
     await call.message.edit_text("Выбери источник плейлиста:", reply_markup=share_source_keyboard())
     await state.set_state(ExportFlow.choosing_service)
 

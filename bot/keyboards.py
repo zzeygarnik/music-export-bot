@@ -1,10 +1,18 @@
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
+_DEV_CHANNEL_URL = "https://t.me/zgarnik"
+
 _YM_OAUTH_URL = (
     "https://oauth.yandex.ru/authorize"
     "?response_type=token"
     "&client_id=23cabbbdc6cd418abb4b39c32c41195d"
 )
+
+
+def start_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Dev channel", url=_DEV_CHANNEL_URL),
+    ]])
 
 
 def service_keyboard() -> InlineKeyboardMarkup:
@@ -30,7 +38,7 @@ def service_keyboard() -> InlineKeyboardMarkup:
         )],
         [InlineKeyboardButton(
             text="Новости об этом и других проектах",
-            url="https://t.me/zgarnik",
+            url=_DEV_CHANNEL_URL,
         )],
     ])
 
@@ -81,8 +89,8 @@ def token_guide_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def export_type_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+def export_type_keyboard(*, library: bool = False) -> InlineKeyboardMarkup:
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text="Любимые треки",
             callback_data="export:liked",
@@ -104,6 +112,11 @@ def export_type_keyboard() -> InlineKeyboardMarkup:
         )],
         [InlineKeyboardButton(text="← Назад", callback_data="export:back_to_source")],
     ])
+    if library:
+        keyboard.inline_keyboard = keyboard.inline_keyboard[:2] + [[
+            InlineKeyboardButton(text="← Назад", callback_data="faq:library"),
+        ]]
+    return keyboard
 
 
 def export_type_csv_keyboard() -> InlineKeyboardMarkup:
@@ -160,10 +173,6 @@ def sc_menu_keyboard() -> InlineKeyboardMarkup:
             callback_data="sc:yt_search",
             icon_custom_emoji_id="6037397706505195857",
         )],
-        [InlineKeyboardButton(
-            text="Найти на VK Музыке",
-            callback_data="sc:vk_search",
-        )],
     ]
     rows += [
         [InlineKeyboardButton(
@@ -215,15 +224,17 @@ def yt_fallback_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def sc_results_keyboard(results: list) -> InlineKeyboardMarkup:
+def sc_results_keyboard(results: list, *, chat_search: bool = False) -> InlineKeyboardMarkup:
     buttons = []
     for i, r in enumerate(results):
         mins, secs = divmod(r.duration, 60)
         text = f"{r.artist} — {r.title} [{mins}:{secs:02d}]"
         if len(text) > 64:
             text = text[:61] + "..."
-        buttons.append([InlineKeyboardButton(text=text, callback_data=f"sc_pick:{i}")])
-    buttons.append([InlineKeyboardButton(text="Назад", callback_data="sc:cancel")])
+        prefix = "song:pick" if chat_search else "sc_pick"
+        buttons.append([InlineKeyboardButton(text=text, callback_data=f"{prefix}:{i}")])
+    if not chat_search:
+        buttons.append([InlineKeyboardButton(text="Назад", callback_data="sc:cancel")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -533,6 +544,8 @@ def spotify_actions_keyboard() -> InlineKeyboardMarkup:
 
 def faq_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Личные плейлисты", callback_data="faq:library",
+                              icon_custom_emoji_id="5870801517140775623")],
         [InlineKeyboardButton(text="📨 Написать администрации", callback_data="faq:contact")],
         [InlineKeyboardButton(text="← В меню", callback_data="faq:back")],
     ])

@@ -1,5 +1,4 @@
 """ExportFlow handlers: /start, service selection, YM auth, export, filter, CSV."""
-import base64
 import logging
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -15,6 +14,7 @@ from aiogram.fsm.context import FSMContext
 from bot.states import ExportFlow, SCSearchFlow, SCBatchFlow, YMShareFlow, FAQFlow
 from bot.keyboards import (
     service_keyboard,
+    start_keyboard,
     export_source_keyboard,
     share_source_keyboard,
     faq_keyboard,
@@ -45,13 +45,15 @@ from config import settings
 from .common import (
     _get_user_info,
     _filter_by_artist,
-    _batch_queue,
     _EXPORT_MENU_TEXT,
     _RETENTION_TEXT,
     _TOKEN_GUIDE,
     _SC_MENU_TEXT,
     _YMS_INPUT_TEXT,
     _FAQ_TEXT,
+    _START_TEXT,
+    _ym_library_tokens,
+    has_active_batch,
     _SC_URL_PLAYLIST_TEXT,
     _YT_PLAYLIST_TEXT,
     _show_batch_access_page,
@@ -66,42 +68,17 @@ log = logging.getLogger(__name__)
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext, command: CommandObject) -> None:
-    user_id = message.from_user.id
-    _batch_queue[:] = [item for item in _batch_queue if item.user_id != user_id]
-    await state.clear()
+    from .inline_router import decode_inline_param
+    from .sc_router import run_chat_search
 
-    # Deep link from inline mode: /start il<base64query>
-    payload = command.args or ""
-    if payload.startswith("il") and len(payload) > 2:
-        try:
-            q = base64.urlsafe_b64decode(payload[2:] + "==").decode().strip()
-        except Exception:
-            q = ""
-        if q:
-            await state.update_data(inline_search_query=q)
-            await state.set_state(SCSearchFlow.sc_menu)
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="☁️ SoundCloud", callback_data="inline_search:sc"),
-                    InlineKeyboardButton(text="▶️ YouTube", callback_data="inline_search:yt"),
-                ],
-                [InlineKeyboardButton(text="← Главное меню", callback_data="inline_search:cancel")],
-            ])
-            msg = await message.answer(
-                f"🔍 Ищешь «<b>{q}</b>»?",
-                parse_mode="HTML",
-                reply_markup=kb,
-            )
-            set_active_msg(user_id, msg.message_id)
-            return
-
-    msg = await message.answer(
-        '👋 Привет! Что хочешь сделать?\n\n💡 Пришли ссылку на альбом или плейлист из ЯМ / Spotify — сразу предложу действия.',
-        parse_mode="HTML",
-        reply_markup=service_keyboard(),
-    )
-    set_active_msg(user_id, msg.message_id)
-    await state.set_state(ExportFlow.choosing_service)
+    _ym_library_tokens.pop(message.from_user.id, None)
+    if not has_active_batch(message.from_user.id):
+        await state.clear()
+    query = decode_inline_param(command.args or "")
+    if query:
+        await run_chat_search(message, state, query)
+    else:
+        await message.answer(_START_TEXT, parse_mode="HTML", reply_markup=start_keyboard())
 
 
 # ── /faq ──────────────────────────────────────────────────────────────────────
@@ -175,16 +152,20 @@ async def cmd_mystats(message: Message) -> None:
 
 @router.message(Command("faq"))
 async def cmd_faq(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await state.set_state(ExportFlow.choosing_service)
+    if not has_active_batch(message.from_user.id):
+        if (await state.get_data()).get("retention") == "single":
+            _ym_library_tokens.pop(message.from_user.id, None)
+        await state.clear()
+        await state.set_state(ExportFlow.choosing_service)
     msg = await message.answer(_FAQ_TEXT, parse_mode="HTML", reply_markup=faq_keyboard())
     set_active_msg(message.from_user.id, msg.message_id)
 
 
 @router.callback_query(F.data == "faq:back")
 async def on_faq_back(call: CallbackQuery, state: FSMContext) -> None:
-    await call.message.edit_text("👋 Привет! Что хочешь сделать?", reply_markup=service_keyboard())
-    await state.set_state(ExportFlow.choosing_service)
+    await call.message.edit_text(_START_TEXT, parse_mode="HTML", reply_markup=start_keyboard())
+    if not has_active_batch(call.from_user.id):
+        await state.set_state(None)
 
 
 @router.callback_query(F.data == "faq:back_to_faq")
@@ -193,8 +174,28 @@ async def on_faq_back_to_faq(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(ExportFlow.choosing_service)
 
 
+@router.callback_query(F.data == "faq:library")
+async def on_faq_library(call: CallbackQuery, state: FSMContext) -> None:
+    if has_active_batch(call.from_user.id):
+        await call.answer("⚠️ У тебя уже идёт скачивание.", show_alert=True)
+        return
+    await state.set_state(ExportFlow.choosing_service)
+    await state.update_data(library=True)
+    await call.message.edit_text(
+        "Выбери источник для экспорта:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Яндекс Музыка", callback_data="service:yandex")],
+            [InlineKeyboardButton(text="Мои лайки", callback_data="faq:spotify_likes")],
+            [InlineKeyboardButton(text="← Назад", callback_data="faq:back_to_faq")],
+        ]),
+    )
+
+
 @router.callback_query(F.data == "faq:contact")
 async def on_faq_contact(call: CallbackQuery, state: FSMContext) -> None:
+    if has_active_batch(call.from_user.id):
+        await call.answer("⚠️ У тебя уже идёт скачивание.", show_alert=True)
+        return
     await call.message.edit_text(
         "📨 <b>Написать администрации</b>\n\nВведите сообщение для модерации в поле ниже:",
         parse_mode="HTML",
@@ -329,6 +330,11 @@ async def on_service_back_to_main(call: CallbackQuery, state: FSMContext) -> Non
 
 @router.callback_query(ExportFlow.choosing_service, F.data == "service:yandex")
 async def on_service_yandex(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if data.get("library") and call.from_user.id in _ym_library_tokens:
+        await call.message.edit_text(_EXPORT_MENU_TEXT, reply_markup=export_type_keyboard(library=True))
+        await state.set_state(ExportFlow.choosing_export_type)
+        return
     await call.message.edit_text(_RETENTION_TEXT, parse_mode="HTML", reply_markup=retention_keyboard())
     await state.update_data(service="yandex")
     await state.set_state(ExportFlow.choosing_retention)
@@ -363,6 +369,9 @@ async def on_service_share(call: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(ExportFlow.choosing_retention, F.data == "retention:back")
 async def on_retention_back(call: CallbackQuery, state: FSMContext) -> None:
+    if (await state.get_data()).get("library"):
+        await on_faq_library(call, state)
+        return
     await call.message.edit_text(
         "Выбери источник для экспорта:",
         reply_markup=export_source_keyboard(),
@@ -428,8 +437,10 @@ async def on_token_received(message: Message, state: FSMContext) -> None:
         return
 
     await log_event(user_id, username, "auth_ok", "success")
-    await state.update_data(token=token)
-    await status_msg.edit_text(_EXPORT_MENU_TEXT, reply_markup=export_type_keyboard())
+    data = await state.get_data()
+    _ym_library_tokens[user_id] = token
+    await state.update_data(token=None)
+    await status_msg.edit_text(_EXPORT_MENU_TEXT, reply_markup=export_type_keyboard(library=bool(data.get("library"))))
     await state.set_state(ExportFlow.choosing_export_type)
 
 
@@ -446,7 +457,7 @@ async def on_export_liked(call: CallbackQuery, state: FSMContext) -> None:
     await call.message.edit_text("⏳ Загружаю любимые треки…")
 
     try:
-        tracks = await YandexMusicSource(data["token"]).get_liked_tracks()
+        tracks = await YandexMusicSource(_ym_library_tokens.get(user_id) or data.get("token")).get_liked_tracks()
     except Exception as e:
         log.exception("export_liked failed user=%s: %s", user_id, e)
         await log_event(user_id, username, "export_liked", "error", detail=type(e).__name__)
@@ -457,14 +468,8 @@ async def on_export_liked(call: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         return
 
-    await log_event(user_id, username, "export_liked", "success", track_count=len(tracks))
-    await state.update_data(sc_tracks=tracks, export_filename="liked_tracks.txt", is_exporting=False)
-    await call.message.edit_text(
-        f"✅ Загружено: <b>{len(tracks)}</b> треков.\n\nЧто делаем?",
-        parse_mode="HTML",
-        reply_markup=export_options_keyboard(len(tracks)),
-    )
-    await state.set_state(ExportFlow.export_options)
+    await log_event(user_id, username, "yms_load", "success", track_count=len(tracks))
+    await show_ym_library_collection(call.message, state, "Любимые треки", tracks)
 
 
 @router.callback_query(ExportFlow.choosing_export_type, F.data == "export:playlists")
@@ -474,7 +479,7 @@ async def on_export_playlists(call: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
 
     try:
-        playlists = await YandexMusicSource(data["token"]).get_playlists()
+        playlists = await YandexMusicSource(_ym_library_tokens.get(user_id) or data.get("token")).get_playlists()
     except Exception as e:
         log.exception("get_playlists failed user=%s: %s", user_id, e)
         await log_event(user_id, username, "export_playlist", "error", detail=type(e).__name__)
@@ -486,7 +491,7 @@ async def on_export_playlists(call: CallbackQuery, state: FSMContext) -> None:
 
     if not playlists:
         await call.message.edit_text("😔 Плейлисты не найдены.\n\nВыбери другой вариант:",
-                                     reply_markup=export_type_keyboard())
+                                     reply_markup=export_type_keyboard(library=bool(data.get("library"))))
         return
 
     await state.update_data(playlists=playlists)
@@ -537,7 +542,7 @@ async def on_link_received(message: Message, state: FSMContext) -> None:
     status_msg = await message.answer("⏳ Загружаю плейлист…")
     set_active_msg(user_id, status_msg.message_id)
     try:
-        title, tracks = await YandexMusicSource(data["token"]).get_playlist_by_url(url)
+        title, tracks = await YandexMusicSource(_ym_library_tokens.get(user_id) or data.get("token")).get_playlist_by_url(url)
     except ValueError as e:
         log.warning("export_by_link ValueError user=%s url=%s: %s", user_id, url[:80], e)
         await log_event(user_id, username, "export_by_link", "error", detail="invalid_url_or_not_found")
@@ -589,12 +594,10 @@ async def on_playlist_selected(call: CallbackQuery, state: FSMContext) -> None:
 
     playlists = data.get("playlists", [])
     title = next((p["title"] for p in playlists if str(p["kind"]) == playlist_id), "playlist")
-    safe_title = "".join(c for c in title if c.isalnum() or c in " _-").strip() or "playlist"
-
     await call.message.edit_text(f"⏳ Загружаю треки из «{title}»…")
 
     try:
-        tracks = await YandexMusicSource(data["token"]).get_playlist_tracks(playlist_id)
+        tracks = await YandexMusicSource(_ym_library_tokens.get(user_id) or data.get("token")).get_playlist_tracks(playlist_id)
     except Exception as e:
         log.exception("export_playlist failed user=%s: %s", user_id, e)
         await log_event(user_id, username, "export_playlist", "error", detail=type(e).__name__)
@@ -605,19 +608,30 @@ async def on_playlist_selected(call: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         return
 
-    await log_event(user_id, username, "export_playlist", "success", track_count=len(tracks))
-    await state.update_data(sc_tracks=tracks, export_filename=f"{safe_title}.txt", is_exporting=False)
-    await call.message.edit_text(
-        f"✅ Загружено <b>«{safe_title}»</b> — {len(tracks)} треков.\n\nЧто делаем?",
-        parse_mode="HTML",
-        reply_markup=export_options_keyboard(len(tracks)),
-    )
-    await state.set_state(ExportFlow.export_options)
+    await log_event(user_id, username, "yms_load", "success", track_count=len(tracks))
+    await show_ym_library_collection(call.message, state, title, tracks)
+
+
+async def show_ym_library_collection(message: Message, state: FSMContext, title: str, tracks: list[dict]) -> None:
+    from .collection_router import show_collection
+
+    data = await state.get_data()
+    if data.get("retention") == "single":
+        _ym_library_tokens.pop(state.key.user_id, None)
+        await state.clear()
+    else:
+        await state.update_data(is_exporting=False)
+        await state.set_state(None)
+    if not tracks:
+        await message.edit_text("😔 Треков не найдено.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[]))
+        return
+    await show_collection(message, state, title, tracks, "Яндекс Музыка")
 
 
 @router.callback_query(ExportFlow.choosing_playlist, F.data == "export:back")
 async def on_playlist_back(call: CallbackQuery, state: FSMContext) -> None:
-    await call.message.edit_text(_EXPORT_MENU_TEXT, reply_markup=export_type_keyboard())
+    data = await state.get_data()
+    await call.message.edit_text(_EXPORT_MENU_TEXT, reply_markup=export_type_keyboard(library=bool(data.get("library"))))
     await state.set_state(ExportFlow.choosing_export_type)
 
 
@@ -843,6 +857,7 @@ async def _deliver_tracks(
     data = await state.get_data()
     await state.update_data(is_exporting=False)
     if data.get("retention") == "single":
+        _ym_library_tokens.pop(state.key.user_id, None)
         await state.clear()
         await call.message.answer("Токен удалён. Введи /start для нового экспорта.")
     elif not offer_sc:
@@ -904,6 +919,7 @@ async def _deliver_tracks_msg(
     data = await state.get_data()
     await state.update_data(is_exporting=False)
     if data.get("retention") == "single":
+        _ym_library_tokens.pop(state.key.user_id, None)
         await state.clear()
         await status_msg.answer("Токен удалён. Введи /start для нового экспорта.")
     elif not offer_sc:

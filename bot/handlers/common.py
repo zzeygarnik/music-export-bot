@@ -124,6 +124,14 @@ _batch_queue: list[_BatchQueueItem] = []
 # resume _try_start_or_queue() once the admin answers.
 _pending_batch_starts: dict[int, dict] = {}
 
+
+def has_active_batch(user_id: int) -> bool:
+    return (
+        user_id in _cancel_events or user_id in _pending_batch_starts
+        or any(item.user_id == user_id for item in _batch_queue)
+    )
+
+
 # ── Text constants ────────────────────────────────────────────────────────────
 
 _TOKEN_GUIDE = (
@@ -211,25 +219,49 @@ _SPOTIFY_AUTH_TEXT = (
     "3. Вернись в Telegram — бот автоматически получит доступ и загрузит лайки"
 )
 
+_START_TEXT = (
+    "👋 Привет! Я помогу скачать музыку в MP3 с чистыми тегами и обложками, "
+    "выгрузить плейлисты или сменить метаданные трека.\n\n"
+    "<b>Как пользоваться без меню:</b>\n"
+    "• Напиши название трека (например: <i>lil peep - castles</i>) - поиск пойдет "
+    "по нескольким площадкам и вернет лучшее совпадение.\n"
+    "• Пришли любую ссылку - скачаю трек или открою меню загрузки плейлиста/альбома.\n\n"
+    "<i>Поддерживаются без авторизации: Spotify, Apple Music, Deezer, YouTube, SoundCloud, "
+    "Bandcamp, Audiomack и одиночные треки с Yandex Music.</i>"
+)
+_ym_library_tokens: dict[int, str] = {}
+
 _FAQ_TEXT = (
-    "❓ <b>FAQ</b>\n\n"
-    "<b>Что умеет бот?</b>\n"
-    "• Экспорт лайков и плейлистов из Яндекс Музыки в .txt / .csv\n"
-    "• Экспорт плейлистов и альбомов из Spotify в .txt / .csv\n"
-    "• Скачивание треков с SoundCloud и YouTube (поиск, по ссылке)\n"
-    "• Пакетная загрузка плейлиста или альбома целиком\n\n"
-    "🔑 <b>Хранение токенов</b>\n"
-    "Токены авторизации (Яндекс, Spotify) хранятся только в оперативной памяти "
-    "и удаляются при перезапуске бота или команде /start. На диск не записываются.\n\n"
-    "🟢 <b>Spotify: какой доступ запрашивается?</b>\n"
-    "Только чтение лайкнутых треков (<code>user-library-read</code>). "
-    "Бот не может изменять библиотеку или получать доступ к другим данным аккаунта.\n\n"
-    "📁 <b>Временные файлы</b>\n"
-    "Скачанные MP3 и сгенерированные .txt / .csv хранятся на сервере только до момента "
-    "отправки. После этого автоматически удаляются.\n\n"
-    "🗃 <b>База данных</b>\n"
-    "Хранится только анонимная статистика (тип действия, счётчик) и список доступа к "
-    "пакетной загрузке. Треки, токены и личные данные не сохраняются."
+    "<b>Что умеет бот</b>\n"
+    "Здесь можно найти и скачать песню или плейлист в MP3, выгрузить список треков "
+    "или поправить теги у своего файла.\n\n"
+    "<b>Найти песню</b>\n"
+    "Напиши в чат, что ищешь. Лучше всего указать исполнителя и название, "
+    "например <code>lil peep - castles</code>. Если нужен ремикс, лайв или инструментал, "
+    "добавь это к запросу.\n\n"
+    "При уверенном совпадении бот сразу пришлёт аудио. Если есть несколько похожих записей, "
+    "покажет варианты. Пришла другая песня или версия? Нажми <i>«Не тот трек?»</i> под аудио. "
+    "Бот поищет ещё раз в SoundCloud и YouTube и соберёт до пяти вариантов в одном списке.\n\n"
+    "<b>Скачать по ссылке</b>\n"
+    "Принимаются ссылки на треки из <i>Spotify, Apple Music, Deezer, Yandex Music, "
+    "SoundCloud, YouTube, Bandcamp и Audiomack</i>. Для одиночного трека вход в аккаунт не нужен. "
+    "Если прислал обычное видео YouTube, нажми <i>«Скачать аудио»</i>.\n\n"
+    "Ссылка на альбом или плейлист открывает карточку с двумя действиями. "
+    "<i>«Скачать треки»</i> - загрузить весь список, выбрать отдельные песни или собрать ZIP. "
+    "<i>«Экспорт списка»</i> - получить TXT или CSV. В обоих случаях можно отобрать песни по исполнителю. "
+    "Для пакетной загрузки бот может попросить доступ, а большой список - отправить на подтверждение.\n\n"
+    "<b>Личные плейлисты и лайки</b>\n"
+    "Кнопка <i>«Личные плейлисты»</i> внизу этой справки открывает любимые треки и плейлисты "
+    "Yandex Music, а также лайки Spotify. Для личной библиотеки нужно войти в свой аккаунт. "
+    "Если Yandex Music просит вход для конкретной ссылки, бот после входа продолжит с этой же ссылки.\n\n"
+    "<b>Теги, плеер и поиск в других чатах</b>\n"
+    "Пришли аудиофайл, если хочешь поменять название, исполнителя или обложку. "
+    "Плеер открывается через кнопку Telegram, импорт своих файлов запускается из плеера.\n\n"
+    "Чтобы отправить песню в другой чат, набери <i>@FvckCensxrship_bot</i> и название. "
+    "Там доступны треки, которые уже скачивались через бота. Если нужного нет в выдаче, "
+    "можно перейти в бота с тем же запросом.\n\n"
+    "Твоя статистика - /mystats. Если что-то сломалось, нажми <i>«Написать администрации»</i> "
+    "и приложи ссылку или запрос, на котором это произошло."
 )
 
 _BATCH_ACCESS_TEXT = (
@@ -336,7 +368,9 @@ async def notify_admin_sc_error(bot, user_id: int, username: str | None, context
         log.warning("Failed to notify admin about SC error: %s", exc)
 
 
-async def request_batch_start_approval(bot, user_id: int, username: str | None, track_count: int) -> None:
+async def request_batch_start_approval(
+    bot, user_id: int, username: str | None, track_count: int, request_id: str,
+) -> None:
     """Ask the admin to approve/deny starting a large batch download.
 
     Fired when a playlist's track count reaches settings.SC_BATCH_APPROVAL_THRESHOLD —
@@ -347,8 +381,8 @@ async def request_batch_start_approval(bot, user_id: int, username: str | None, 
         return
     name = f"@{username}" if username else f"#{user_id}"
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Разрешить", callback_data=f"batch_start:approve:{user_id}"),
-        InlineKeyboardButton(text="🚫 Отклонить", callback_data=f"batch_start:deny:{user_id}"),
+        InlineKeyboardButton(text="✅ Разрешить", callback_data=f"batch_start:approve:{user_id}:{request_id}"),
+        InlineKeyboardButton(text="🚫 Отклонить", callback_data=f"batch_start:deny:{user_id}:{request_id}"),
     ]])
     try:
         await bot.send_message(

@@ -12,6 +12,7 @@ import logging
 import os
 import re
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from rapidfuzz import fuzz
 
@@ -39,6 +40,15 @@ _JUNK_KEYWORDS = (
     "concert", "interview", "bass boosted",
 )
 _LONG_MIX_HINTS = ("mix", "set", "hour", "full album", "podcast", "compilation")
+_RE_RECORDING_NOISE = re.compile(
+    r"\b(?:official (?:music video|video|audio)|lyric video|lyrics|visualizer|topic)\b",
+    re.IGNORECASE,
+)
+_RE_VERSION = re.compile(
+    r"\b(?:remix|mix|live|slowed|sped up|acoustic|instrumental|cover|"
+    r"extended|radio edit|remaster(?:ed)?|reverb|nightcore|karaoke|demo)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -76,6 +86,53 @@ def _clean_text(text: str) -> str:
     s = _RE_NOISE_BRACKETS.sub("", text).strip()
     s = _RE_LEADING_NUM.sub("", s).strip()
     return s.lower()
+
+
+def recording_text(text: str) -> str:
+    """Ignore upload labels while retaining words that describe the recording."""
+    text = _RE_RECORDING_NOISE.sub("", _clean_text(text))
+    return " ".join(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def _recording_signature(result: SCResult) -> tuple[str, str, tuple[str, ...]]:
+    artist = recording_text(result.artist)
+    title = recording_text(strip_artist_prefix(result.artist, result.title))
+    if artist and title.startswith(artist + " "):
+        title = title[len(artist) + 1:]
+    return artist, title, tuple(sorted(_RE_VERSION.findall(title)))
+
+
+def _provider_url_key(url: str) -> tuple[str, str]:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").removeprefix("www.")
+    path = parsed.path.strip("/")
+    if host in {"youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be"}:
+        video = parse_qs(parsed.query).get("v", [""])[0]
+        if host == "youtu.be" or path.startswith(("shorts/", "live/")):
+            video = path.split("/")[-1]
+        if video:
+            return "youtube.com", video
+    return host, path
+
+
+def is_confident_match(
+    ranked: list[tuple[float, str, SCResult]],
+    artist: str,
+    title: str,
+    duration: int | None,
+) -> bool:
+    if not ranked:
+        return False
+    score, _, result = ranked[0]
+    candidate_artist, candidate_title, _ = _recording_signature(result)
+    return (
+        bool(artist and title)
+        and score >= 90
+        and (len(ranked) == 1 or score - ranked[1][0] >= 8)
+        and candidate_title == recording_text(title)
+        and fuzz.ratio(candidate_artist, recording_text(artist)) >= 85
+        and (not duration or bool(result.duration and abs(result.duration - duration) <= max(7, duration * 0.04)))
+    )
 
 
 def is_duration_compatible(
@@ -232,6 +289,78 @@ class TrackResolver:
     def __init__(self, providers: list[AudioProvider] | None = None) -> None:
         self.providers = providers or [SoundCloudProvider(), YouTubeProvider()]
 
+    async def search_candidates(
+        self,
+        query: str,
+        *,
+        bot: Any,
+        artist: str = "",
+        title: str = "",
+        duration: int | None = None,
+        duration_is_hint: bool = False,
+        rejected_url: str = "",
+    ) -> list[tuple[float, str, SCResult]]:
+        """Search the available providers together and return one ranked list."""
+        async def search(provider: AudioProvider) -> list[SCResult]:
+            if not provider.is_available():
+                return []
+            try:
+                return await asyncio.wait_for(
+                    provider.search(query, max_results=5, bot=bot), timeout=12
+                )
+            except Exception as error:
+                log.warning("%s search failed: %s", provider.name, error)
+                return []
+
+        groups = await asyncio.gather(*(search(provider) for provider in self.providers))
+        rejected = _provider_url_key(rejected_url) if rejected_url else None
+        requested_versions = set(_RE_VERSION.findall(query.lower()))
+        ranked = []
+        for provider, results in zip(self.providers, groups):
+            for result in results:
+                if not result.url or _provider_url_key(result.url) == rejected:
+                    continue
+                expected = None if duration_is_hint else duration
+                if not is_duration_compatible(
+                    expected, result.duration, provider=provider.name,
+                    allow_long_mix=any(word in query.lower() for word in _LONG_MIX_HINTS),
+                ):
+                    continue
+                score = score_candidate(artist, title or query, expected, result, provider=provider.name)
+                if not title:
+                    match = fuzz.token_set_ratio(
+                        recording_text(query), recording_text(f"{result.artist} {result.title}")
+                    )
+                    if match >= 65:
+                        score = max(score or 0, match * 0.82)
+                if score is None:
+                    continue
+                if requested_versions:
+                    versions = set(_recording_signature(result)[2])
+                    score += 12 if requested_versions <= versions else -20
+                if duration_is_hint and duration and result.duration:
+                    score += max(0, 10 - abs(duration - result.duration))
+                ranked.append((score, provider.name, result))
+
+        selected = []
+        signatures = []
+        urls = set()
+        for score, provider, result in sorted(ranked, key=lambda item: item[0], reverse=True):
+            url_key = _provider_url_key(result.url)
+            signature = _recording_signature(result)
+            if url_key in urls or any(
+                signature == existing and result.duration and duration_seconds
+                and abs(result.duration - duration_seconds) <= 3
+                for existing, duration_seconds in signatures
+            ):
+                continue
+            selected.append((score, provider, result))
+            signatures.append((signature, result.duration))
+            urls.add(url_key)
+            if len(selected) == 5:
+                break
+        return selected
+
     async def _lookup_cache(
         self,
         artist: str,
@@ -270,7 +399,7 @@ class TrackResolver:
                         req_duration, hit.get("duration"), provider=hit.get("provider", "")
                     ):
                         continue
-                    return hit["file_id"], cache_key, hit.get("duration")
+                    return hit["file_id"], hit.get("cache_key") or cache_key, hit.get("duration")
             except Exception:
                 pass
         return None

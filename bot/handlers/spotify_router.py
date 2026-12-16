@@ -85,6 +85,7 @@ async def on_spotify_playlist(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(SpotifyFlow.playlist_waiting)
 
 
+@router.callback_query(ExportFlow.choosing_service, F.data == "faq:spotify_likes")
 @router.callback_query(SpotifyFlow.menu, F.data == "spotify:liked")
 async def on_spotify_liked(call: CallbackQuery, state: FSMContext) -> None:
     source = _spotify_source()
@@ -155,13 +156,9 @@ async def on_spotify_load_liked_auto(call: CallbackQuery, state: FSMContext) -> 
         return
 
     await log_event(user_id, username, "spotify_liked_load", "success", track_count=len(tracks))
-    await state.update_data(spotify_tracks=tracks, spotify_title="Мои лайки Spotify")
-    await status_msg.edit_text(
-        f'✅ Загружено <b>{len(tracks)}</b> сохранённых треков.\n\nЧто делаем?',
-        parse_mode="HTML",
-        reply_markup=spotify_actions_keyboard(),
-    )
-    await state.set_state(SpotifyFlow.actions)
+    from .collection_router import show_collection
+    await show_collection(status_msg, state, "Мои лайки Spotify", tracks, "Spotify")
+    await state.set_state(None)
 
 
 # ── Playlist URL input ────────────────────────────────────────────────────────
@@ -191,14 +188,10 @@ async def load_spotify_url(
         await status_msg.edit_text("😔 Плейлист пуст или недоступен.", reply_markup=spotify_cancel_keyboard())
         return False
     await log_event(user_id, username, "spotify_playlist_load", "success", track_count=len(tracks), detail=title[:80])
-    await state.update_data(spotify_tracks=tracks, spotify_title=title)
-    safe_title = title[:50]
-    await status_msg.edit_text(
-        f'✅ Загружен плейлист <b>«{safe_title}»</b> — {len(tracks)} треков.\n\nЧто делаем?',
-        parse_mode="HTML",
-        reply_markup=spotify_actions_keyboard(),
-    )
-    await state.set_state(SpotifyFlow.actions)
+    from .collection_router import show_collection
+    await show_collection(status_msg, state, title, tracks, "Spotify")
+    if await state.get_state() == SpotifyFlow.playlist_waiting.state:
+        await state.set_state(None)
     return True
 
 
@@ -263,7 +256,7 @@ async def on_spotify_auth_input(message: Message, state: FSMContext) -> None:
         log.exception("Spotify liked tracks failed user=%s: %s", user_id, e)
         await status_msg.edit_text(
             "❌ Не удалось загрузить лайки. Попробуй ещё раз.",
-            reply_markup=_auth_keyboard(source.get_auth_url()),
+            reply_markup=_auth_keyboard(await source.get_auth_url()),
         )
         return
 
@@ -272,13 +265,9 @@ async def on_spotify_auth_input(message: Message, state: FSMContext) -> None:
         return
 
     await log_event(user_id, username, "spotify_liked_load", "success", track_count=len(tracks))
-    await state.update_data(spotify_tracks=tracks, spotify_title="Мои лайки Spotify")
-    await status_msg.edit_text(
-        f'✅ Загружено <b>{len(tracks)}</b> сохранённых треков.\n\nЧто делаем?',
-        parse_mode="HTML",
-        reply_markup=spotify_actions_keyboard(),
-    )
-    await state.set_state(SpotifyFlow.actions)
+    from .collection_router import show_collection
+    await show_collection(status_msg, state, "Мои лайки Spotify", tracks, "Spotify")
+    await state.set_state(None)
 
 
 # ── Actions ───────────────────────────────────────────────────────────────────
