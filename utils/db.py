@@ -183,6 +183,43 @@ async def _create_tables() -> None:
             CREATE INDEX IF NOT EXISTS user_track_history_user_file_idx
             ON user_track_history (user_id, file_id)
         """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_favorites (
+                user_id  BIGINT      NOT NULL,
+                file_id  TEXT        NOT NULL,
+                added_at TIMESTAMPTZ DEFAULT NOW(),
+                PRIMARY KEY (user_id, file_id)
+            )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS user_favorites_user_added_idx
+            ON user_favorites (user_id, added_at DESC)
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_playlists (
+                id         BIGSERIAL   PRIMARY KEY,
+                user_id    BIGINT      NOT NULL,
+                name       TEXT        NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS user_playlists_user_created_idx
+            ON user_playlists (user_id, created_at DESC)
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_playlist_tracks (
+                playlist_id BIGINT      NOT NULL REFERENCES user_playlists(id) ON DELETE CASCADE,
+                file_id     TEXT        NOT NULL,
+                position    INTEGER     NOT NULL DEFAULT 0,
+                added_at    TIMESTAMPTZ DEFAULT NOW(),
+                PRIMARY KEY (playlist_id, file_id)
+            )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS user_playlist_tracks_order_idx
+            ON user_playlist_tracks (playlist_id, position, added_at)
+        """)
 
 
 async def save_track_to_history(
@@ -245,11 +282,20 @@ async def get_user_track_history(user_id: int, limit: int = 50) -> list[dict]:
     try:
         async with _pool.acquire() as conn:
             rows = await conn.fetch("""
-                SELECT file_id, artist, title, source, duration, thumb_id, sent_at,
-                       custom_title, custom_artist, custom_cover_path
-                FROM user_track_history
-                WHERE user_id = $1
-                ORDER BY sent_at DESC
+                SELECT h.file_id, h.artist, h.title, h.source, h.duration, h.thumb_id, h.sent_at,
+                       h.custom_title, h.custom_artist, h.custom_cover_path,
+                       (f.file_id IS NOT NULL) AS is_favorite
+                FROM (
+                    SELECT DISTINCT ON (file_id)
+                           file_id, artist, title, source, duration, thumb_id, sent_at,
+                           custom_title, custom_artist, custom_cover_path
+                    FROM user_track_history
+                    WHERE user_id = $1
+                    ORDER BY file_id, sent_at DESC, id DESC
+                ) h
+                LEFT JOIN user_favorites f
+                  ON f.user_id = $1 AND f.file_id = h.file_id
+                ORDER BY h.sent_at DESC
                 LIMIT $2
             """, user_id, limit)
             return [
@@ -264,11 +310,45 @@ async def get_user_track_history(user_id: int, limit: int = 50) -> list[dict]:
                     "custom_title":      r["custom_title"] or "",
                     "custom_artist":     r["custom_artist"] or "",
                     "custom_cover_path": r["custom_cover_path"] or "",
+                    "is_favorite":       bool(r["is_favorite"]),
                 }
                 for r in rows
             ]
     except Exception as e:
         log.warning("get_user_track_history failed: %s", e)
+        return []
+
+
+async def get_user_recent_inline_tracks(user_id: int, limit: int = 15) -> list[dict]:
+    """Return user's most recent distinct downloaded tracks for empty inline queries."""
+    if _pool is None:
+        return []
+    try:
+        async with _pool.acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT file_id,
+                       COALESCE(NULLIF(custom_artist, ''), artist, '') AS artist,
+                       COALESCE(NULLIF(custom_title, ''), title, '')   AS title
+                FROM (
+                    SELECT DISTINCT ON (file_id)
+                           file_id, artist, title, custom_artist, custom_title, sent_at, id
+                    FROM user_track_history
+                    WHERE user_id = $1 AND file_id IS NOT NULL AND file_id != ''
+                    ORDER BY file_id, sent_at DESC, id DESC
+                ) sub
+                ORDER BY sent_at DESC
+                LIMIT $2
+            """, user_id, limit)
+            return [
+                {
+                    "file_id": r["file_id"],
+                    "artist": r["artist"] or "",
+                    "title": r["title"] or "",
+                }
+                for r in rows
+            ]
+    except Exception as e:
+        log.warning("get_user_recent_inline_tracks failed: %s", e)
         return []
 
 
@@ -287,13 +367,37 @@ async def get_track_message_id(user_id: int, file_id: str) -> int | None:
 
 
 async def update_track_file_id(user_id: int, old_file_id: str, new_file_id: str) -> None:
-    """Replace a stale file_id with a freshly obtained one from Telegram."""
+    """Replace a stale file_id with a freshly obtained one from Telegram across user tables."""
     try:
         async with _pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE user_track_history SET file_id=$1 WHERE user_id=$2 AND file_id=$3",
-                new_file_id, user_id, old_file_id,
-            )
+            async with conn.transaction():
+                await conn.execute(
+                    "UPDATE user_track_history SET file_id=$1 WHERE user_id=$2 AND file_id=$3",
+                    new_file_id, user_id, old_file_id,
+                )
+                await conn.execute("""
+                    INSERT INTO user_favorites (user_id, file_id, added_at)
+                    SELECT user_id, $1, added_at FROM user_favorites
+                    WHERE user_id=$2 AND file_id=$3
+                    ON CONFLICT (user_id, file_id) DO NOTHING
+                """, new_file_id, user_id, old_file_id)
+                await conn.execute(
+                    "DELETE FROM user_favorites WHERE user_id=$1 AND file_id=$2",
+                    user_id, old_file_id,
+                )
+                await conn.execute("""
+                    INSERT INTO user_playlist_tracks (playlist_id, file_id, position, added_at)
+                    SELECT pt.playlist_id, $1, pt.position, pt.added_at
+                    FROM user_playlist_tracks pt
+                    JOIN user_playlists p ON p.id = pt.playlist_id
+                    WHERE p.user_id=$2 AND pt.file_id=$3
+                    ON CONFLICT (playlist_id, file_id) DO NOTHING
+                """, new_file_id, user_id, old_file_id)
+                await conn.execute("""
+                    DELETE FROM user_playlist_tracks pt
+                    USING user_playlists p
+                    WHERE pt.playlist_id = p.id AND p.user_id=$1 AND pt.file_id=$2
+                """, user_id, old_file_id)
             log.info("update_track_file_id: user=%s old=%s new=%s", user_id, old_file_id, new_file_id)
     except Exception as e:
         log.warning("update_track_file_id failed: %s", e)
@@ -1322,9 +1426,167 @@ async def save_object_key(file_id: str, object_key: str) -> None:
 async def delete_track_from_history(user_id: int, file_id: str) -> None:
     try:
         async with _pool.acquire() as conn:
-            await conn.execute(
-                'DELETE FROM user_track_history WHERE user_id = $1 AND file_id = $2',
-                user_id, file_id,
-            )
+            async with conn.transaction():
+                await conn.execute(
+                    "DELETE FROM user_track_history WHERE user_id = $1 AND file_id = $2",
+                    user_id, file_id,
+                )
+                await conn.execute(
+                    "DELETE FROM user_favorites WHERE user_id = $1 AND file_id = $2",
+                    user_id, file_id,
+                )
+                await conn.execute("""
+                    DELETE FROM user_playlist_tracks pt
+                    USING user_playlists p
+                    WHERE pt.playlist_id = p.id AND p.user_id = $1 AND pt.file_id = $2
+                """, user_id, file_id)
     except Exception as e:
         log.warning('delete_track_from_history failed: %s', e)
+
+
+# ── Mini App Favorites & Playlists ────────────────────────────────────────
+
+async def set_track_favorite(user_id: int, file_id: str, favorite: bool) -> bool:
+    try:
+        async with _pool.acquire() as conn:
+            if favorite:
+                await conn.execute("""
+                    INSERT INTO user_favorites (user_id, file_id)
+                    VALUES ($1, $2)
+                    ON CONFLICT (user_id, file_id) DO NOTHING
+                """, user_id, file_id)
+            else:
+                await conn.execute(
+                    "DELETE FROM user_favorites WHERE user_id = $1 AND file_id = $2",
+                    user_id, file_id,
+                )
+            return True
+    except Exception as e:
+        log.warning("set_track_favorite failed: %s", e)
+        return False
+
+
+async def get_user_playlists(user_id: int) -> list[dict]:
+    try:
+        async with _pool.acquire() as conn:
+            pl_rows = await conn.fetch("""
+                SELECT id, name, created_at
+                FROM user_playlists
+                WHERE user_id = $1
+                ORDER BY created_at DESC, id DESC
+            """, user_id)
+            if not pl_rows:
+                return []
+            tr_rows = await conn.fetch("""
+                SELECT pt.playlist_id, pt.file_id
+                FROM user_playlist_tracks pt
+                JOIN user_playlists p ON p.id = pt.playlist_id
+                WHERE p.user_id = $1
+                ORDER BY pt.position ASC, pt.added_at ASC
+            """, user_id)
+            tracks_by_pl: dict[int, list[str]] = {}
+            for r in tr_rows:
+                tracks_by_pl.setdefault(int(r["playlist_id"]), []).append(r["file_id"])
+            return [
+                {
+                    "id": int(r["id"]),
+                    "name": r["name"],
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                    "file_ids": tracks_by_pl.get(int(r["id"]), []),
+                    "track_count": len(tracks_by_pl.get(int(r["id"]), [])),
+                }
+                for r in pl_rows
+            ]
+    except Exception as e:
+        log.warning("get_user_playlists failed: %s", e)
+        return []
+
+
+async def create_user_playlist(user_id: int, name: str) -> dict | None:
+    try:
+        async with _pool.acquire() as conn:
+            row = await conn.fetchrow("""
+                INSERT INTO user_playlists (user_id, name)
+                VALUES ($1, $2)
+                RETURNING id, name, created_at
+            """, user_id, name)
+            if not row:
+                return None
+            return {
+                "id": int(row["id"]),
+                "name": row["name"],
+                "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+                "file_ids": [],
+                "track_count": 0,
+            }
+    except Exception as e:
+        log.warning("create_user_playlist failed: %s", e)
+        return None
+
+
+async def rename_user_playlist(user_id: int, playlist_id: int, name: str) -> bool:
+    try:
+        async with _pool.acquire() as conn:
+            res = await conn.execute(
+                "UPDATE user_playlists SET name = $1 WHERE id = $2 AND user_id = $3",
+                name, playlist_id, user_id,
+            )
+            return res.endswith("1")
+    except Exception as e:
+        log.warning("rename_user_playlist failed: %s", e)
+        return False
+
+
+async def delete_user_playlist(user_id: int, playlist_id: int) -> bool:
+    try:
+        async with _pool.acquire() as conn:
+            res = await conn.execute(
+                "DELETE FROM user_playlists WHERE id = $1 AND user_id = $2",
+                playlist_id, user_id,
+            )
+            return res.endswith("1")
+    except Exception as e:
+        log.warning("delete_user_playlist failed: %s", e)
+        return False
+
+
+async def add_track_to_playlist(user_id: int, playlist_id: int, file_id: str) -> bool:
+    try:
+        async with _pool.acquire() as conn:
+            async with conn.transaction():
+                owner = await conn.fetchval(
+                    "SELECT user_id FROM user_playlists WHERE id = $1",
+                    playlist_id,
+                )
+                if owner != user_id:
+                    return False
+                next_pos = await conn.fetchval(
+                    "SELECT COALESCE(MAX(position) + 1, 0) FROM user_playlist_tracks WHERE playlist_id = $1",
+                    playlist_id,
+                )
+                await conn.execute("""
+                    INSERT INTO user_playlist_tracks (playlist_id, file_id, position)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (playlist_id, file_id) DO NOTHING
+                """, playlist_id, file_id, int(next_pos or 0))
+                return True
+    except Exception as e:
+        log.warning("add_track_to_playlist failed: %s", e)
+        return False
+
+
+async def remove_track_from_playlist(user_id: int, playlist_id: int, file_id: str) -> bool:
+    try:
+        async with _pool.acquire() as conn:
+            res = await conn.execute("""
+                DELETE FROM user_playlist_tracks pt
+                USING user_playlists p
+                WHERE pt.playlist_id = p.id
+                  AND p.id = $1
+                  AND p.user_id = $2
+                  AND pt.file_id = $3
+            """, playlist_id, user_id, file_id)
+            return not res.endswith("0")
+    except Exception as e:
+        log.warning("remove_track_from_playlist failed: %s", e)
+        return False

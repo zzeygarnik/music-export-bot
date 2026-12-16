@@ -30,6 +30,8 @@ from web import security
 from tests.test_stage1_security import make_init_data
 
 sc_router = importlib.import_module("bot.handlers.sc_router")
+sc_delivery = importlib.import_module("bot.handlers.sc.delivery")
+sc_batch = importlib.import_module("bot.handlers.sc.batch")
 
 
 class _FakeConn:
@@ -162,7 +164,7 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
         handlers_dir = Path(sc_router.__file__).parent
         offenders: list[str] = []
         pattern = re.compile(r"edit_(?:text|reply_markup|caption)\([^)]*reply_markup\s*=\s*None\b", re.DOTALL)
-        for py_file in sorted(handlers_dir.glob("*.py")):
+        for py_file in sorted(handlers_dir.rglob("*.py")):
             text = py_file.read_text(encoding="utf-8")
             for m in pattern.finditer(text):
                 line_no = text.count("\n", 0, m.start()) + 1
@@ -195,14 +197,14 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
         async def fake_log_track_sent(*args, **kwargs):
             log_calls.append((args, kwargs))
 
-        with patch.object(sc_router, "get_cached_entry", AsyncMock(return_value=None)), \
-             patch.object(sc_router, "download_with_proxy_rotation", AsyncMock(return_value=(tmp_path, {"artist": "Artist", "title": "Song", "duration": 180}))), \
-             patch.object(sc_router._s3, "upload_if_needed", AsyncMock(return_value="s3_md5_key")), \
-             patch.object(sc_router, "save_cached_file_id", AsyncMock()), \
-             patch.object(sc_router, "remember_delivered_track", AsyncMock()), \
-             patch.object(sc_router, "log_track_sent", side_effect=fake_log_track_sent), \
-             patch.object(sc_router, "save_object_key", AsyncMock()) as mock_save_key, \
-             patch.object(sc_router, "log_event", AsyncMock()):
+        with patch.object(sc_delivery, "get_cached_entry", AsyncMock(return_value=None)), \
+             patch.object(sc_delivery, "download_with_proxy_rotation", AsyncMock(return_value=(tmp_path, {"artist": "Artist", "title": "Song", "duration": 180}))), \
+             patch.object(sc_delivery._s3, "upload_if_needed", AsyncMock(return_value="s3_md5_key")), \
+             patch.object(sc_delivery, "save_cached_file_id", AsyncMock()), \
+             patch.object(sc_delivery, "remember_delivered_track", AsyncMock()), \
+             patch.object(sc_delivery, "log_track_sent", side_effect=fake_log_track_sent), \
+             patch.object(sc_delivery, "save_object_key", AsyncMock()) as mock_save_key, \
+             patch.object(sc_delivery, "log_event", AsyncMock()):
             await sc_router._sc_download_and_send(msg, state, result, 55, return_to_menu=False, source="sc")
             await asyncio.sleep(0)  # let create_task(log_track_sent) run
 
@@ -263,14 +265,14 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
             set_state=AsyncMock(),
         )
 
-        with patch.object(sc_router, "_fetch_track", side_effect=fake_fetch), \
-             patch.object(sc_router, "update_batch_live", AsyncMock()), \
-             patch.object(sc_router, "save_cached_file_id", AsyncMock()), \
-             patch.object(sc_router, "remember_delivered_track", AsyncMock()), \
-             patch.object(sc_router, "log_track_sent", AsyncMock()), \
-             patch.object(sc_router, "log_event", AsyncMock()), \
-             patch.object(sc_router, "_process_queue", AsyncMock()), \
-             patch.object(sc_router._s3, "upload_if_needed", AsyncMock(return_value="s3k")):
+        with patch.object(sc_batch, "_fetch_track", side_effect=fake_fetch), \
+             patch.object(sc_batch, "update_batch_live", AsyncMock()), \
+             patch.object(sc_batch, "save_cached_file_id", AsyncMock()), \
+             patch.object(sc_batch, "remember_delivered_track", AsyncMock()), \
+             patch.object(sc_batch, "log_track_sent", AsyncMock()), \
+             patch.object(sc_batch, "log_event", AsyncMock()), \
+             patch.object(sc_batch, "_process_queue", AsyncMock()), \
+             patch.object(sc_batch._s3, "upload_if_needed", AsyncMock(return_value="s3k")):
             await sc_router._run_batch_download(progress_msg, state, 777, "tester", tracks, 0)
 
         self.assertLessEqual(peak_active, sc_router._BATCH_PREFETCH)
@@ -312,7 +314,7 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(app_main.db, "user_owns_file", AsyncMock(return_value=True)), \
                  patch.object(app_main.db, "get_object_key", AsyncMock(return_value="k1")), \
                  patch("utils.s3._client", return_value=fake_s3_client):
-                resp = await client.get("/api/player/stream/fid_ok", params={"tma": init_ok})
+                resp = await client.get("/api/player/stream/fid_ok", headers={"X-Tg-Init-Data": init_ok})
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(await resp.read(), b"abcdef")
                 for _ in range(20):
@@ -334,8 +336,7 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
                  patch("utils.s3._client", return_value=fake_s3_client):
                 resp_416 = await client.get(
                     "/api/player/stream/fid_ok",
-                    params={"tma": init_ok},
-                    headers={"Range": "bytes=999999-"},
+                    headers={"X-Tg-Init-Data": init_ok, "Range": "bytes=999999-"},
                 )
                 self.assertEqual(resp_416.status, 416)
                 bot.get_file.assert_not_awaited()

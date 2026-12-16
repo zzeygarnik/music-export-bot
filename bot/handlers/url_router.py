@@ -8,7 +8,6 @@ from aiogram.filters import Filter
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 
-from bot.keyboards import service_keyboard, sc_menu_keyboard
 from bot.message_context import load_message_context, save_message_context
 from bot.states import (
     SCSearchFlow, SCBatchFlow,
@@ -18,7 +17,6 @@ from bot.states import (
     AudioTagFlow,
     VKSearchFlow,
 )
-from bot.tracker import set_active_msg
 from .common import _get_user_info, _parse_ym_share
 
 router = Router()
@@ -177,72 +175,7 @@ async def on_audio_url_button(call: CallbackQuery, state: FSMContext) -> None:
     await _handle_direct_url(call, state, saved["url"], status)
 
 
-# ── Callbacks ─────────────────────────────────────────────────────────────────
-
-@router.callback_query(F.data == "url_detect:load_ym")
-async def on_url_load_ym(call: CallbackQuery, state: FSMContext) -> None:
-    from .yms_router import load_ym_url  # lazy import avoids circular dependency
-    user_id, username = _get_user_info(call)
-    data = await state.get_data()
-    url = data.get("url_detected", "")
-    if not url:
-        await call.answer("Ссылка не найдена. Пришли снова.", show_alert=True)
-        return
-    await call.answer()
-    status_msg = await call.message.edit_text("⏳ Загружаю…")
-    set_active_msg(user_id, status_msg.message_id)
-    await load_ym_url(status_msg, state, url, user_id, username)
-
-
-@router.callback_query(F.data == "url_detect:load_spotify")
-async def on_url_load_spotify(call: CallbackQuery, state: FSMContext) -> None:
-    from .spotify_router import load_spotify_url  # lazy import avoids circular dependency
-    user_id, username = _get_user_info(call)
-    data = await state.get_data()
-    url = data.get("url_detected", "")
-    if not url:
-        await call.answer("Ссылка не найдена. Пришли снова.", show_alert=True)
-        return
-    await call.answer()
-    status_msg = await call.message.edit_text("⏳ Загружаю…")
-    set_active_msg(user_id, status_msg.message_id)
-    await load_spotify_url(status_msg, state, url, user_id, username)
-
-
-@router.callback_query(F.data == "url_detect:sc_search")
-async def on_url_sc_search(call: CallbackQuery, state: FSMContext) -> None:
-    await call.answer()
-    await state.set_state(SCSearchFlow.sc_menu)
-    await call.message.edit_text(
-        "Найди трек через поиск — введи название или используй кнопки ниже:",
-        reply_markup=sc_menu_keyboard(),
-    )
-    set_active_msg(call.message.chat.id, call.message.message_id)
-
-
-@router.callback_query(F.data == "url_detect:yt_search")
-async def on_url_yt_search(call: CallbackQuery, state: FSMContext) -> None:
-    await call.answer()
-    await state.set_state(SCSearchFlow.yt_search_query)
-    from bot.keyboards import sc_cancel_keyboard
-    await call.message.edit_text(
-        "🎬 Введи название трека для поиска на YouTube:",
-        reply_markup=sc_cancel_keyboard(),
-    )
-    set_active_msg(call.message.chat.id, call.message.message_id)
-
-
-@router.callback_query(F.data == "url_detect:download_url")
-async def on_url_download(call: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    url = data.get("url_detected", "")
-    if not url:
-        await call.answer("Ссылка не найдена. Пришли снова.", show_alert=True)
-        return
-    await call.answer()
-
-    status_msg = await call.message.edit_text("⏳ Получаю информацию по ссылке…")
-    await _handle_direct_url(call, state, url, status_msg)
+# ── Direct & external URL helpers ─────────────────────────────────────────────
 
 
 async def _handle_direct_url(event: Message | CallbackQuery, state: FSMContext, url: str, status_msg: Message) -> None:
@@ -303,18 +236,6 @@ async def _handle_direct_url(event: Message | CallbackQuery, state: FSMContext, 
             ) if host in url), "YouTube",
         )
         await show_collection(status_msg, state, title, tracks, source)
-
-
-@router.callback_query(F.data == "url_detect:download_track")
-async def on_url_download_track(call: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    url = data.get("url_detected", "")
-    if not url:
-        await call.answer("Ссылка не найдена. Пришли снова.", show_alert=True)
-        return
-    await call.answer()
-    status = await call.message.edit_text("⏳ Получаю название трека…")
-    await _search_link_track(call, state, url, status)
 
 
 async def _search_link_track(event: Message | CallbackQuery, state: FSMContext, url: str, status: Message) -> None:
@@ -386,34 +307,6 @@ async def _start_external_collection(event: Message | CallbackQuery, state: FSMC
     await show_collection(status_msg, state, title, tracks, "Apple Music" if "music.apple.com" in url else "Deezer")
 
 
-@router.callback_query(F.data == "url_detect:load_external")
-async def on_url_load_external(call: CallbackQuery, state: FSMContext) -> None:
-    user_id, _ = _get_user_info(call)
-    data = await state.get_data()
-    url = data.get("url_detected", "")
-    if not url:
-        await call.answer("Ссылка не найдена. Пришли снова.", show_alert=True)
-        return
-    await call.answer()
-    status_msg = await call.message.edit_text("⏳ Загружаю треклист…")
-    set_active_msg(user_id, status_msg.message_id)
-    await _start_external_collection(call, state, url, status_msg)
-
-
-@router.callback_query(F.data == "url_detect:load_deezer_short")
-async def on_url_deezer_short(call: CallbackQuery, state: FSMContext) -> None:
-    user_id, _ = _get_user_info(call)
-    data = await state.get_data()
-    url = data.get("url_detected", "")
-    if not url:
-        await call.answer("Ссылка не найдена. Пришли снова.", show_alert=True)
-        return
-    await call.answer()
-    status_msg = await call.message.edit_text("⏳ Открываю ссылку Deezer…")
-    set_active_msg(user_id, status_msg.message_id)
-    await _open_deezer_short(call, state, url, status_msg)
-
-
 async def _open_deezer_short(event: Message | CallbackQuery, state: FSMContext, url: str, status_msg: Message) -> None:
     import asyncio
     from core.metadata_resolver import _resolve_redirect_sync, _normalize_url
@@ -446,10 +339,3 @@ async def _open_spotify_short(event: Message | CallbackQuery, state: FSMContext,
         await _search_link_track(event, state, resolved, status_msg)
     else:
         await load_spotify_url(status_msg, state, resolved, user_id, username)
-
-
-@router.callback_query(F.data == "url_detect:cancel")
-async def on_url_cancel(call: CallbackQuery, state: FSMContext) -> None:
-    await call.answer()
-    await call.message.edit_text("Выбери действие:", reply_markup=service_keyboard())
-    set_active_msg(call.message.chat.id, call.message.message_id)

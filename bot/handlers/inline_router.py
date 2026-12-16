@@ -5,7 +5,7 @@ import logging
 from aiogram import Router
 from aiogram.types import InlineQuery, InlineQueryResultCachedAudio, ChosenInlineResult
 
-from utils.db import search_cache_fuzzy
+from utils.db import get_user_recent_inline_tracks, search_cache_fuzzy
 from utils.event_log import log_event
 
 router = Router()
@@ -37,7 +37,27 @@ async def on_inline_query(query: InlineQuery) -> None:
     q = (query.query or "").strip()
 
     if not q:
-        await query.answer([], cache_time=0)
+        recent = await get_user_recent_inline_tracks(query.from_user.id, limit=15)
+        if not recent:
+            await query.answer(
+                [],
+                switch_pm_text="🔍 Найти трек в боте",
+                switch_pm_parameter="start",
+                cache_time=10,
+                is_personal=True,
+            )
+            return
+        recent_results = [
+            InlineQueryResultCachedAudio(id=f"rec:{i}", audio_file_id=hit["file_id"])
+            for i, hit in enumerate(recent)
+        ]
+        await query.answer(
+            recent_results,
+            switch_pm_text="🔍 Найти другой трек в боте →",
+            switch_pm_parameter="start",
+            cache_time=10,
+            is_personal=True,
+        )
         return
 
     hits = await search_cache_fuzzy(q, threshold=70)
@@ -76,13 +96,21 @@ async def on_chosen_inline_result(result: ChosenInlineResult) -> None:
     username = result.from_user.username or str(user_id)
     query = result.query or ""
 
-    try:
-        idx = int(result.result_id)
-    except ValueError:
-        return
+    result_id = result.result_id or ""
+    if result_id.startswith("rec:"):
+        try:
+            idx = int(result_id.split(":", 1)[1])
+        except ValueError:
+            return
+        hits = await get_user_recent_inline_tracks(user_id, limit=15)
+    else:
+        try:
+            idx = int(result_id)
+        except ValueError:
+            return
+        hits = await search_cache_fuzzy(query, threshold=70)
 
-    hits = await search_cache_fuzzy(query, threshold=70)
-    if idx < len(hits):
+    if 0 <= idx < len(hits):
         hit = hits[idx]
         artist = hit.get("artist", "")
         title = hit.get("title", "")

@@ -3,10 +3,12 @@ __pycache__
 *.pyc
 *.pyo
 .git
-.env
 *.log
 sc_cookies.txt
 yt_cookies.txt
-miniapp_dist/covers
+miniapp_dist
+MiniApp/node_modules
+MiniApp/dist
 node_modules
 .pytest_cache
+docs

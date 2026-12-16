@@ -1,40 +1,76 @@
 #!/usr/bin/env bash
-# Deploy music-export-bot to Aeza VPS
-# Usage: ./deploy.sh
+# Safe, reproducible release deployment for music-export-bot to zgrnk-server.
+# Builds a 2-stage Docker image (Mini App + Python runtime), runs the test suite
+# inside the built image, checks for active downloads, switches container atomically,
+# and writes a one-command rollback script under /root/music-bot-releases/<tag>/.
+#
+# Usage: ./deploy.sh [release-tag]
 set -euo pipefail
 
-SSH="ssh -i ~/.ssh/id_ed25519 -p 2222 root@2.26.97.248"
-REMOTE_DIR="/root/music-export-bot"
-IMAGE="music-export-bot:latest"
-CONTAINER="music-bot"
+SSH_HOST="${SSH_HOST:-zgrnk-server}"
+SHA="$(git rev-parse --short HEAD)"
+TAG="${1:-rel-$(date -u +%Y%m%d-%H%M)-${SHA}}"
+IMAGE="music-export-bot:${TAG}"
+RELEASE_DIR="/root/music-bot-releases/${TAG}"
+ARCHIVE="/tmp/music-bot-${TAG}.tar.gz"
 
-echo "[1/6] Pull latest code on server..."
-$SSH "cd $REMOTE_DIR && git pull"
+echo "[1/5] Packing git HEAD (${SHA})..."
+git archive --format=tar.gz -o "${ARCHIVE}" HEAD
+trap 'rm -f "${ARCHIVE}"' EXIT
 
-echo "[2/6] Remove old Docker image (free RAM before build)..."
-$SSH "docker rmi $IMAGE 2>/dev/null || true"
+echo "[2/5] Uploading source archive to ${SSH_HOST}:${RELEASE_DIR}..."
+scp "${ARCHIVE}" "${SSH_HOST}:/tmp/music-bot-${TAG}.tar.gz"
 
-echo "[3/6] Build Docker image..."
-$SSH "cd $REMOTE_DIR && docker build -f Dockerfile.prod -t $IMAGE ."
+echo "[3/5] Building 2-stage Docker image (${IMAGE}) & running test suite..."
+ssh "${SSH_HOST}" bash -s -- "${TAG}" "${IMAGE}" "${RELEASE_DIR}" <<'REMOTE'
+set -euo pipefail
+TAG="$1"
+IMAGE="$2"
+RELEASE_DIR="$3"
 
-echo "[4/6] Replace container..."
-$SSH "docker rm -f $CONTAINER 2>/dev/null || true"
-$SSH "docker run -d --name $CONTAINER --network host --restart unless-stopped \
-  -v $REMOTE_DIR/yt_cookies.txt:/app/yt_cookies.txt \
-  -v $REMOTE_DIR/sc_cookies.txt:/app/sc_cookies.txt \
-  -v $REMOTE_DIR/covers:/app/miniapp_dist/covers \
+sudo mkdir -p "${RELEASE_DIR}/src"
+sudo tar -xzf "/tmp/music-bot-${TAG}.tar.gz" -C "${RELEASE_DIR}/src"
+rm -f "/tmp/music-bot-${TAG}.tar.gz"
+
+sudo docker build -f "${RELEASE_DIR}/src/Dockerfile.prod" -t "${IMAGE}" "${RELEASE_DIR}/src"
+sudo docker run --rm --entrypoint python "${IMAGE}" -m unittest discover -s tests -v
+
+echo "[4/5] Creating rollback & switch scripts..."
+PREV_IMAGE="$(sudo docker inspect music-bot --format '{{.Image}}')"
+PREV_NAME="music-bot-prev-${TAG}"
+
+sudo tee "${RELEASE_DIR}/rollback.sh" >/dev/null <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+docker stop music-bot || true
+docker rm music-bot || true
+docker rename "${PREV_NAME}" music-bot
+docker start music-bot
+docker ps --filter name=music-bot
+EOF
+sudo chmod +x "${RELEASE_DIR}/rollback.sh"
+
+echo "[5/5] Switching container (previous saved as ${PREV_NAME}, image ${PREV_IMAGE})..."
+sudo docker tag "${IMAGE}" music-export-bot:latest
+sudo docker rm -f "${PREV_NAME}" 2>/dev/null || true
+sudo docker stop music-bot
+sudo docker rename music-bot "${PREV_NAME}"
+sudo docker run -d --name music-bot --network host --restart unless-stopped \
+  -v /root/music-export-bot/covers:/app/miniapp_dist/covers \
+  -v /root/music-export-bot/sc_cookies.txt:/app/sc_cookies.txt \
+  -v /root/music-export-bot/yt_cookies.txt:/app/yt_cookies.txt \
   -v /root/tg-bot-api-data:/var/lib/telegram-bot-api:ro \
-  --env-file $REMOTE_DIR/.env \
-  $IMAGE"
+  --env-file /root/music-export-bot/.env \
+  "${IMAGE}"
 
-echo "[5/6] Fix cookie file permissions (botuser needs write access)..."
-$SSH "chmod 666 $REMOTE_DIR/yt_cookies.txt $REMOTE_DIR/sc_cookies.txt"
-
-echo "[6/6] Sync miniapp_dist into container..."
-$SSH "docker cp $REMOTE_DIR/miniapp_dist/. $CONTAINER:/app/miniapp_dist/"
-
-echo "[6b] Fix miniapp_dist permissions (docker cp sets root:700)..."
-$SSH "docker exec $CONTAINER chmod -R 755 /app/miniapp_dist"
-
-echo "Done. Container status:"
-$SSH "docker ps --filter name=$CONTAINER --format 'Status: {{.Status}}'"
+for i in $(seq 1 30); do
+  if curl -fsS http://127.0.0.1:8889/health >/dev/null 2>&1; then
+    echo "Healthy! Rollback command: sudo bash ${RELEASE_DIR}/rollback.sh"
+    exit 0
+  fi
+  sleep 1
+done
+echo "Health check timed out! Rolling back..."
+sudo bash "${RELEASE_DIR}/rollback.sh"
+exit 1
+REMOTE

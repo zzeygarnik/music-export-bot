@@ -1,0 +1,1388 @@
+"""Batch download queue, admin approvals, playlist options, track selection, and execution."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from collections import Counter, deque
+from datetime import datetime, timezone
+from secrets import token_hex
+
+from aiogram import F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from rapidfuzz import fuzz
+
+from bot.keyboards import (
+    EMPTY_KB,
+    export_type_keyboard,
+    sc_batch_token_keyboard,
+    sc_cancel_queue_keyboard,
+    sc_menu_keyboard,
+    sc_playlists_keyboard,
+    sc_resume_confirm_keyboard,
+    sc_resume_keyboard,
+    sc_stop_keyboard,
+    share_source_keyboard,
+    spotify_actions_keyboard,
+    start_keyboard,
+    track_feedback_keyboard,
+    tsel_panel_keyboard,
+    tsel_results_keyboard,
+    tsel_selected_keyboard,
+    ym_share_actions_keyboard,
+)
+from bot.message_context import load_message_context, save_message_context
+from bot.states import ExportFlow, SCBatchFlow, SCSearchFlow, SpotifyFlow, YMShareFlow
+from bot.tracker import set_active_msg
+from config import settings
+from core.resolver import TrackFetchResult, is_duration_compatible
+from core.ym_source import YandexMusicSource
+from utils import s3 as _s3
+from utils.db import delete_cached_file_id, is_batch_allowed, save_cached_file_id
+from utils.event_log import log_event, update_batch_live
+
+from .. import common as _hcommon
+from ..common import (
+    _SC_MENU_TEXT,
+    _START_TEXT,
+    _TOKEN_GUIDE,
+    _BatchQueueItem,
+    _batch_queue,
+    _batch_semaphore,
+    _cancel_events,
+    _filter_by_artist,
+    _get_user_info,
+    _progress_bar,
+    _show_batch_access_page,
+    has_active_batch,
+    log_track_sent,
+    notify_admin_sc_error,
+)
+from .delivery import (
+    _fetch_track,
+    _safe_audio_filename,
+    _sc_is_disabled_for,
+    _send_as_zip,
+    remember_delivered_track,
+)
+
+router = Router()
+log = logging.getLogger(__name__)
+
+_BATCH_OPTIONS_BACK = InlineKeyboardMarkup(inline_keyboard=[[
+    InlineKeyboardButton(text="← Назад", callback_data="sc_resume:filter_back"),
+]])
+_BATCH_INNER_CONCURRENCY = 2
+_BATCH_PREFETCH = 4
+_batch_progress_ids: dict[int, int] = {}
+_TrackFetchResult = TrackFetchResult
+
+
+async def _process_queue() -> None:
+    """Start the next queued batch download if a slot is available."""
+    if not _batch_queue:
+        return
+    item = _batch_queue.pop(0)
+
+    data = await item.state.get_data()
+    if not data.get("in_batch_queue"):
+        asyncio.create_task(_process_queue())
+        return
+
+    await item.state.update_data(in_batch_queue=False)
+
+    for i, queued in enumerate(_batch_queue):
+        try:
+            if queued.message_id:
+                await queued.bot.edit_message_text(
+                    chat_id=queued.chat_id,
+                    message_id=queued.message_id,
+                    text=f"⏳ Ты теперь <b>#{i + 1}</b> в очереди — начнём автоматически.",
+                    parse_mode="HTML",
+                    reply_markup=sc_cancel_queue_keyboard(),
+                )
+            else:
+                await queued.bot.send_message(
+                    queued.chat_id,
+                    f"⏳ Ты теперь <b>#{i + 1}</b> в очереди.",
+                    parse_mode="HTML",
+                )
+        except Exception:
+            pass
+
+    try:
+        msg = await item.bot.send_message(
+            item.chat_id,
+            f"▶️ Твоя очередь! Начинаю скачивание <b>{len(item.tracks)}</b> треков…",
+            parse_mode="HTML",
+            reply_markup=sc_stop_keyboard(),
+        )
+        set_active_msg(item.user_id, msg.message_id)
+        await item.state.set_state(SCBatchFlow.sc_downloading)
+        asyncio.create_task(
+            _run_batch_download(msg, item.state, item.user_id, item.username, item.tracks, item.start_idx)
+        )
+    except Exception as e:
+        log.warning("Failed to start queued download for user=%s: %s", item.user_id, e)
+        asyncio.create_task(_process_queue())
+
+
+async def _try_start_or_queue(
+    call,
+    state,
+    user_id: int,
+    username,
+    tracks: list,
+    start_idx: int,
+    start_text: str | None = None,
+    *,
+    approved: bool = False,
+) -> None:
+    """Start batch download immediately, or add user to queue if all slots are taken."""
+    if not await is_batch_allowed(user_id, username):
+        data = await state.get_data()
+        collection = data.get("sc_collection") if data.get("sc_resume_back_cb") == "collection" else None
+        back = "batch_req_back:sc_menu"
+        if collection:
+            await save_message_context(state, "collection", call.message.message_id, collection)
+            back = "collection:download"
+        await _show_batch_access_page(call, back_cb=back)
+        return
+
+    tracks = tracks[start_idx:]
+    start_idx = 0
+    seen: set[tuple[str, str]] = set()
+    deduped: list[dict] = []
+    for t in tracks:
+        key = (t.get("artist", "").lower().strip(), t.get("title", "").lower().strip())
+        if key not in seen:
+            seen.add(key)
+            deduped.append(t)
+    dup_count = len(tracks) - len(deduped)
+    if dup_count > 0:
+        log.info("Deduplicated %d duplicate tracks for user=%s (%d→%d)", dup_count, user_id, len(tracks), len(deduped))
+        tracks = deduped
+        if start_text:
+            start_text = start_text.rstrip("…") + f"\n<i>Убрано дублей: {dup_count}.</i>"
+
+    threshold = settings.SC_BATCH_APPROVAL_THRESHOLD
+    is_admin = settings.ADMIN_ID != 0 and user_id == settings.ADMIN_ID
+    if threshold > 0 and len(tracks) >= threshold and not is_admin and not approved:
+        request_id = token_hex(4)
+        _hcommon._pending_batch_starts[user_id] = {
+            "call": call,
+            "state": state,
+            "user_id": user_id,
+            "username": username,
+            "tracks": tracks,
+            "start_idx": start_idx,
+            "start_text": start_text,
+            "request_id": request_id,
+        }
+        await call.message.edit_text(
+            f"⏳ Плейлист большой (<b>{len(tracks)}</b> треков) — жду подтверждения администратора.\n\n"
+            f"Как только решение будет принято, пришлю уведомление.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+        )
+        await state.set_state(SCBatchFlow.sc_pending_approval)
+        asyncio.create_task(
+            _hcommon.request_batch_start_approval(call.message.bot, user_id, username, len(tracks), request_id)
+        )
+        return
+
+    if _batch_semaphore.locked():
+        if any(item.user_id == user_id for item in _batch_queue):
+            await call.answer("⏳ Ты уже в очереди.", show_alert=True)
+            return
+        pos = len(_batch_queue) + 1
+        _batch_queue.append(_BatchQueueItem(
+            user_id=user_id,
+            username=username,
+            chat_id=call.message.chat.id,
+            bot=call.message.bot,
+            state=state,
+            tracks=tracks,
+            start_idx=start_idx,
+            message_id=call.message.message_id,
+        ))
+        await state.update_data(in_batch_queue=True)
+        await call.message.edit_text(
+            f"⏳ Все слоты заняты ({settings.SC_MAX_BATCH_DOWNLOADS}/{settings.SC_MAX_BATCH_DOWNLOADS}).\n\n"
+            f"Ты <b>#{pos}</b> в очереди — начнём автоматически, как только освободится место.",
+            parse_mode="HTML",
+            reply_markup=sc_cancel_queue_keyboard(),
+        )
+        await state.set_state(SCBatchFlow.sc_queued)
+    else:
+        text = start_text or f"▶️ Начинаю скачивание <b>{len(tracks)}</b> треков…"
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=sc_stop_keyboard())
+        await state.set_state(SCBatchFlow.sc_downloading)
+        asyncio.create_task(_run_batch_download(call.message, state, user_id, username, tracks, start_idx))
+
+
+def _take_batch_approval(callback_data: str) -> dict | None:
+    _, _, user_id, *request_id = callback_data.split(":")
+    if not user_id.isdecimal():
+        return None
+    target = int(user_id)
+    pending = _hcommon._pending_batch_starts.get(target)
+    if pending and request_id == [pending["request_id"]]:
+        return _hcommon._pending_batch_starts.pop(target)
+    return None
+
+
+@router.callback_query(F.data.startswith("batch_start:approve:"))
+async def on_batch_start_approve(call: CallbackQuery) -> None:
+    if not settings.ADMIN_ID or call.from_user.id != settings.ADMIN_ID:
+        await call.answer()
+        return
+    pending = _take_batch_approval(call.data)
+    if pending is None:
+        await call.answer("Запрос уже обработан или устарел.", show_alert=True)
+        return
+    target_id = pending["user_id"]
+    await call.answer("Разрешено")
+    try:
+        await call.message.edit_text(call.message.text + "\n\n✅ Разрешено.", reply_markup=EMPTY_KB)
+    except Exception:
+        pass
+    try:
+        await pending["call"].message.bot.send_message(
+            target_id, "✅ Администратор разрешил загрузку — начинаю."
+        )
+    except Exception as exc:
+        log.warning("Failed to notify user of batch approval: %s", exc)
+    await _try_start_or_queue(
+        pending["call"], pending["state"], pending["user_id"], pending["username"],
+        pending["tracks"], pending["start_idx"], pending["start_text"], approved=True,
+    )
+
+
+@router.callback_query(F.data.startswith("batch_start:deny:"))
+async def on_batch_start_deny(call: CallbackQuery) -> None:
+    if not settings.ADMIN_ID or call.from_user.id != settings.ADMIN_ID:
+        await call.answer()
+        return
+    pending = _take_batch_approval(call.data)
+    if pending is None:
+        await call.answer("Запрос уже обработан или устарел.", show_alert=True)
+        return
+    target_id = pending["user_id"]
+    await call.answer("Отклонено")
+    try:
+        await call.message.edit_text(call.message.text + "\n\n🚫 Отклонено.", reply_markup=EMPTY_KB)
+    except Exception:
+        pass
+    try:
+        await pending["state"].clear()
+    except Exception:
+        pass
+    try:
+        await pending["call"].message.bot.send_message(
+            target_id, "🚫 Администратор отклонил загрузку этого плейлиста."
+        )
+    except Exception as exc:
+        log.warning("Failed to notify user of batch denial: %s", exc)
+
+
+@router.callback_query(SCSearchFlow.sc_menu, F.data == "sc:batch")
+async def on_sc_batch_menu(call: CallbackQuery, state: FSMContext) -> None:
+    if _sc_is_disabled_for(call.from_user.id):
+        await call.answer("⛔ Скачивание с SoundCloud временно недоступно. Попробуй позже.", show_alert=True)
+        return
+    if not await is_batch_allowed(call.from_user.id, call.from_user.username):
+        await _show_batch_access_page(call, back_cb="batch_req_back:sc_menu")
+        return
+    await call.message.edit_text(
+        "📥 <b>Скачать плейлист с SoundCloud</b>\n\n" + _TOKEN_GUIDE,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=sc_batch_token_keyboard(),
+    )
+    await state.set_state(SCBatchFlow.sc_ym_token)
+
+
+@router.callback_query(F.data == "sc:batch_from_ym")
+async def on_sc_batch_from_ym(call: CallbackQuery, state: FSMContext) -> None:
+    if not await is_batch_allowed(call.from_user.id, call.from_user.username):
+        await _show_batch_access_page(call, back_cb="batch_req_back:main")
+        return
+    data = await state.get_data()
+    sc_tracks = data.get("sc_tracks")
+    if not sc_tracks:
+        await call.answer(
+            "Данные плейлиста недоступны. Введи /start чтобы начать заново.",
+            show_alert=True,
+        )
+        return
+    try:
+        await call.message.edit_reply_markup(reply_markup=EMPTY_KB)
+    except Exception:
+        pass
+    await state.update_data(sc_resume_back_cb="sc_menu")
+    msg = await call.message.answer(
+        f"📥 Готов скачать <b>{len(sc_tracks)}</b> треков с SoundCloud.\n\nС какого трека начать?",
+        parse_mode="HTML",
+        reply_markup=sc_resume_keyboard(zip_mode=data.get("zip_mode", False)),
+    )
+    set_active_msg(call.from_user.id, msg.message_id)
+    await state.set_state(SCBatchFlow.sc_resume_choice)
+
+
+@router.message(SCBatchFlow.sc_ym_token)
+async def on_sc_ym_token(message: Message, state: FSMContext) -> None:
+    user_id, username = _get_user_info(message)
+    if not message.text:
+        await message.answer("❌ Нужно отправить текст — токен из адресной строки браузера.")
+        return
+
+    token = message.text.strip()
+    if len(token) < 10:
+        await message.answer("❌ Токен слишком короткий. Отправь токен ещё раз.", parse_mode="HTML")
+        return
+
+    status_msg = await message.answer("⏳ Проверяю токен…")
+    set_active_msg(user_id, status_msg.message_id)
+    try:
+        source = YandexMusicSource(token)
+        await source._get_client()
+    except Exception as e:
+        log.warning("SC batch YM auth failed user=%s: %s", user_id, e)
+        await log_event(user_id, username, "auth_fail", "error", detail=type(e).__name__)
+        await status_msg.edit_text("❌ Не удалось авторизоваться. Отправь токен ещё раз.", parse_mode="HTML")
+        return
+
+    try:
+        playlists = await source.get_playlists()
+    except Exception as e:
+        log.exception("SC batch get_playlists failed user=%s: %s", user_id, e)
+        await status_msg.edit_text("❌ Не удалось загрузить плейлисты. Нажми /start чтобы начать заново.")
+        return
+
+    playlists = [{"kind": "liked", "title": "❤️ Любимые треки"}] + playlists
+    await state.update_data(sc_ym_token=token, sc_playlists=playlists)
+    await status_msg.edit_text("📋 Выбери плейлист:", reply_markup=sc_playlists_keyboard(playlists))
+    await state.set_state(SCBatchFlow.sc_ym_playlist)
+
+
+@router.callback_query(SCBatchFlow.sc_ym_playlist, F.data.startswith("sc_pl:"))
+async def on_sc_ym_playlist_selected(call: CallbackQuery, state: FSMContext) -> None:
+    user_id, _ = _get_user_info(call)
+    playlist_id = call.data.split(":", 1)[1]
+    data = await state.get_data()
+
+    token = data.get("sc_ym_token")
+    playlists = data.get("sc_playlists", [])
+    title = next((p["title"] for p in playlists if str(p["kind"]) == playlist_id), "playlist")
+
+    await call.message.edit_text(f"⏳ Загружаю треки из «{title}»…")
+
+    try:
+        source = YandexMusicSource(token)
+        if playlist_id == "liked":
+            tracks = await source.get_liked_tracks()
+        else:
+            tracks = await source.get_playlist_tracks(playlist_id)
+    except Exception as e:
+        log.exception("SC batch playlist load failed user=%s: %s", user_id, e)
+        await call.message.edit_text("❌ Не удалось загрузить плейлист. Нажми /start чтобы начать заново.")
+        await state.clear()
+        return
+
+    if not tracks:
+        await call.message.edit_text("😔 Плейлист пуст.", reply_markup=sc_menu_keyboard())
+        await state.set_state(SCSearchFlow.sc_menu)
+        return
+
+    await state.update_data(sc_tracks=tracks, sc_resume_back_cb="sc_ym_playlists", sc_filter_artists=[], sc_original_tracks=None, zip_mode=False)
+    await call.message.edit_text(
+        f"📥 Готов скачать <b>{len(tracks)}</b> треков с SoundCloud из «{title}».\n\nС какого трека начать?",
+        parse_mode="HTML",
+        reply_markup=sc_resume_keyboard(zip_mode=False),
+    )
+    await state.set_state(SCBatchFlow.sc_resume_choice)
+
+
+@router.callback_query(SCBatchFlow.sc_resume_choice, F.data == "sc_resume:back")
+async def on_sc_resume_back(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    back_cb = data.get("sc_resume_back_cb", "sc_menu")
+
+    if back_cb == "collection" and data.get("sc_collection"):
+        from ..collection_router import show_collection
+        collection = data["sc_collection"]
+        await show_collection(call.message, state, **collection)
+        await state.set_state(None)
+        return
+
+    if back_cb == "sc_ym_playlists":
+        playlists = data.get("sc_playlists", [])
+        if playlists:
+            await call.message.edit_text("📋 Выбери плейлист:", reply_markup=sc_playlists_keyboard(playlists))
+            await state.set_state(SCBatchFlow.sc_ym_playlist)
+            return
+        back_cb = "sc_menu"
+
+    if back_cb == "yms_actions":
+        tracks = data.get("yms_tracks", [])
+        title = data.get("yms_playlist_title", "Плейлист")
+        safe_title = title[:50] if title else "Плейлист"
+        await call.message.edit_text(
+            f'✅ <b>«{safe_title}»</b> — {len(tracks)} треков.\n\nЧто делаем?',
+            parse_mode="HTML",
+            reply_markup=ym_share_actions_keyboard(),
+        )
+        await state.set_state(YMShareFlow.actions)
+        return
+
+    if back_cb == "spotify_actions":
+        tracks = data.get("spotify_tracks", [])
+        title = data.get("spotify_title", "Spotify")
+        safe_title = title[:50]
+        await call.message.edit_text(
+            f'✅ <b>«{safe_title}»</b> — {len(tracks)} треков.\n\nЧто делаем?',
+            parse_mode="HTML",
+            reply_markup=spotify_actions_keyboard(),
+        )
+        await state.set_state(SpotifyFlow.actions)
+        return
+
+    if back_cb == "export_actions":
+        await call.message.edit_text("Что экспортируем?", reply_markup=export_type_keyboard())
+        await state.set_state(ExportFlow.choosing_export_type)
+        return
+
+    if back_cb == "share_source":
+        await call.message.edit_text("Выбери источник плейлиста:", reply_markup=share_source_keyboard())
+        await state.set_state(ExportFlow.choosing_service)
+        return
+
+    await call.message.edit_text(_SC_MENU_TEXT, parse_mode="HTML", reply_markup=sc_menu_keyboard())
+    await state.set_state(SCSearchFlow.sc_menu)
+
+
+@router.callback_query(SCBatchFlow.sc_resume_choice, F.data == "sc_resume:start")
+async def on_sc_resume_start(call: CallbackQuery, state: FSMContext) -> None:
+    user_id = call.from_user.id
+    if user_id in _cancel_events:
+        await call.answer("⚠️ У тебя уже идёт скачивание.", show_alert=True)
+        return
+    data = await state.get_data()
+    tracks = data.get("sc_tracks", [])
+    await _try_start_or_queue(
+        call, state, user_id, call.from_user.username, tracks, 0,
+        f"▶️ Начинаю с первого трека (всего {len(tracks)})…",
+    )
+
+
+@router.callback_query(SCBatchFlow.sc_resume_choice, F.data == "sc_resume:start_reversed")
+async def on_sc_resume_start_reversed(call: CallbackQuery, state: FSMContext) -> None:
+    user_id = call.from_user.id
+    if user_id in _cancel_events:
+        await call.answer("⚠️ У тебя уже идёт скачивание.", show_alert=True)
+        return
+    data = await state.get_data()
+    tracks = list(reversed(data.get("sc_tracks", [])))
+    await state.update_data(sc_tracks=tracks)
+    await _try_start_or_queue(
+        call, state, user_id, call.from_user.username, tracks, 0,
+        f"▶️ Начинаю с первого трека (всего {len(tracks)})…",
+    )
+
+
+@router.callback_query(SCBatchFlow.sc_resume_choice, F.data == "sc_resume:seek")
+async def on_sc_resume_seek(call: CallbackQuery, state: FSMContext) -> None:
+    await call.message.edit_text(
+        "⏩ Введи название трека, с которого хочешь продолжить (или его часть):",
+        reply_markup=_BATCH_OPTIONS_BACK,
+    )
+    await state.set_state(SCBatchFlow.sc_resume_input)
+
+
+@router.message(SCBatchFlow.sc_resume_input)
+async def on_sc_resume_input(message: Message, state: FSMContext) -> None:
+    if not message.text:
+        msg = await message.answer("❌ Нужно отправить текст — название трека.", reply_markup=_BATCH_OPTIONS_BACK)
+        set_active_msg(message.from_user.id, msg.message_id)
+        return
+
+    query = message.text.strip()
+    data = await state.get_data()
+    tracks = data.get("sc_tracks", [])
+
+    best_idx, best_score = 0, 0
+    for i, t in enumerate(tracks):
+        candidate = f"{t.get('artist', '')} {t.get('title', '')}".lower()
+        score = fuzz.token_sort_ratio(query.lower(), candidate)
+        if score > best_score:
+            best_score = score
+            best_idx = i
+
+    if best_score < 30:
+        msg = await message.answer(
+            "😔 Трек не найден в плейлисте. Попробуй другое название.",
+            reply_markup=_BATCH_OPTIONS_BACK,
+        )
+        set_active_msg(message.from_user.id, msg.message_id)
+        return
+
+    next_idx = best_idx + 1
+    if next_idx >= len(tracks):
+        msg = await message.answer(
+            "ℹ️ Это последний трек в плейлисте — нечего скачивать после него.",
+            reply_markup=_BATCH_OPTIONS_BACK,
+        )
+        set_active_msg(message.from_user.id, msg.message_id)
+        return
+
+    found = tracks[best_idx]
+    nxt = tracks[next_idx]
+    confirm_text = (
+        f"Найден трек <b>{best_idx + 1}/{len(tracks)}</b> — "
+        f"{found.get('artist')} — {found.get('title')}\n\n"
+        f"Начну со следующего: <b>{next_idx + 1}/{len(tracks)}</b> — "
+        f"{nxt.get('artist')} — {nxt.get('title')}\n\n"
+        "Верно?"
+    )
+    await state.update_data(sc_resume_idx=next_idx)
+    msg = await message.answer(confirm_text, parse_mode="HTML", reply_markup=sc_resume_confirm_keyboard())
+    set_active_msg(message.from_user.id, msg.message_id)
+    await state.set_state(SCBatchFlow.sc_resume_confirm)
+
+
+@router.callback_query(SCBatchFlow.sc_resume_confirm, F.data == "sc_resume:confirm")
+async def on_sc_resume_confirm(call: CallbackQuery, state: FSMContext) -> None:
+    user_id = call.from_user.id
+    if user_id in _cancel_events:
+        await call.answer("⚠️ У тебя уже идёт скачивание.", show_alert=True)
+        return
+    data = await state.get_data()
+    tracks = data.get("sc_tracks", [])
+    start_idx = data.get("sc_resume_idx", 0)
+    await _try_start_or_queue(
+        call, state, user_id, call.from_user.username, tracks, start_idx,
+        f"▶️ Начинаю с трека {start_idx + 1}/{len(tracks)}…",
+    )
+
+
+@router.callback_query(SCBatchFlow.sc_resume_confirm, F.data == "sc_resume:retry")
+async def on_sc_resume_retry(call: CallbackQuery, state: FSMContext) -> None:
+    await call.message.edit_text(
+        "⏩ Введи название трека, с которого хочешь продолжить:",
+        reply_markup=_BATCH_OPTIONS_BACK,
+    )
+    await state.set_state(SCBatchFlow.sc_resume_input)
+
+
+@router.callback_query(F.data == "sc:stop")
+async def on_sc_stop(call: CallbackQuery) -> None:
+    user_id = call.from_user.id
+    event = _cancel_events.get(user_id)
+    if event and not event.is_set() and _batch_progress_ids.get(user_id) == call.message.message_id:
+        event.set()
+        await call.answer("⛔ Останавливаю после текущего трека…")
+    else:
+        await call.answer("Нет активного скачивания.", show_alert=True)
+
+
+@router.callback_query(SCBatchFlow.sc_queued, F.data == "sc:cancel_queue")
+async def on_cancel_queue(call: CallbackQuery, state: FSMContext) -> None:
+    user_id = call.from_user.id
+    _batch_queue[:] = [item for item in _batch_queue if item.user_id != user_id]
+    await state.update_data(in_batch_queue=False)
+    await call.message.edit_text(_START_TEXT, parse_mode="HTML", reply_markup=start_keyboard())
+    await state.set_state(None)
+
+
+@router.callback_query(F.data.in_({"sc:retry_failed", "sc:retry_batch"}))
+async def on_sc_retry_failed(call: CallbackQuery, state: FSMContext) -> None:
+    user_id = call.from_user.id
+    if has_active_batch(user_id):
+        await call.answer("⚠️ У тебя уже идёт скачивание.", show_alert=True)
+        return
+    if call.data == "sc:retry_batch":
+        data = await load_message_context(state, "batch-retry", call.message.message_id)
+        retry_tracks = data.get("tracks", [])
+    else:
+        data = await state.get_data()
+        retry_tracks = data.get("sc_retry_tracks", [])
+    if not retry_tracks:
+        await call.answer("Нет треков для повтора.", show_alert=True)
+        return
+    await state.update_data(sc_tracks=retry_tracks, sc_retry_tracks=[], zip_mode=data.get("zip_mode", False))
+    await _try_start_or_queue(
+        call, state, user_id, call.from_user.username, retry_tracks, 0,
+        f"🔄 Повторяю скачивание <b>{len(retry_tracks)}</b> не найденных треков.",
+    )
+
+
+# ── Track selection & artist filter ───────────────────────────────────────────
+
+def _tsel_key(t: dict) -> str:
+    return f"{t.get('artist', '')}||{t.get('title', '')}"
+
+
+def _search_in_playlist(query: str, tracks: list[dict]) -> list[dict]:
+    q = query.lower().strip()
+    scored = []
+    for t in tracks:
+        artist = (t.get("artist") or "").lower()
+        title = (t.get("title") or "").lower()
+        score = max(
+            fuzz.partial_ratio(q, artist),
+            fuzz.partial_ratio(q, title),
+            fuzz.token_set_ratio(q, f"{artist} {title}"),
+        )
+        if score >= 70:
+            scored.append((score, t))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [t for _, t in scored[:2]]
+
+
+def _tsel_panel_text(sel_count: int, total: int) -> str:
+    return (
+        f"🎯 <b>Выбор треков для скачивания</b>\n\n"
+        f"Всего в плейлисте: {total}\n"
+        f"Выбрано: <b>{sel_count}</b>\n\n"
+        f"Введи название трека или исполнителя для поиска."
+    )
+
+
+def _tsel_results_text(query: str, results: list[dict], selected_keys: set) -> str:
+    lines = [f"🔍 <b>«{query}»</b> — найдено {len(results)}:\n"]
+    for t in results:
+        mark = "✅" if _tsel_key(t) in selected_keys else "•"
+        lines.append(f"{mark} {t.get('artist', '?')} — {t.get('title', '?')}")
+    return "\n".join(lines)
+
+
+def _tsel_sel_text(selected: list[dict], page: int, page_size: int = 8) -> str:
+    total = len(selected)
+    start = page * page_size
+    lines = [f"📋 <b>Выбранные треки</b> ({total}):\n"]
+    for i, t in enumerate(selected[start:start + page_size], start=start + 1):
+        lines.append(f"{i}. {t.get('artist', '?')} — {t.get('title', '?')}")
+    pages = (total + page_size - 1) // page_size
+    if pages > 1:
+        lines.append(f"\n<i>Страница {page + 1} из {pages}</i>")
+    return "\n".join(lines)
+
+
+@router.callback_query(SCBatchFlow.sc_resume_choice, F.data == "sc_resume:track_select")
+async def on_track_select_start(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    tracks = data.get("sc_tracks", [])
+    if not tracks:
+        await call.answer("Нет треков для выбора.", show_alert=True)
+        return
+    await state.update_data(
+        tsel_selected=[], tsel_results=[], tsel_query="",
+        tsel_artist_all=None, tsel_msg_id=call.message.message_id,
+    )
+    await call.message.edit_text(
+        _tsel_panel_text(0, len(tracks)),
+        parse_mode="HTML",
+        reply_markup=tsel_panel_keyboard(0),
+    )
+    await state.set_state(SCBatchFlow.track_selection)
+
+
+@router.callback_query(SCBatchFlow.sc_resume_choice, F.data == "sc_resume:filter_artist")
+async def on_sc_resume_filter_artist(call: CallbackQuery, state: FSMContext) -> None:
+    await call.message.edit_text("🔍 Введи имя исполнителя для фильтрации:", reply_markup=_BATCH_OPTIONS_BACK)
+    await state.set_state(SCBatchFlow.filter_input)
+
+
+@router.callback_query(SCBatchFlow.filter_input, F.data == "sc_resume:filter_back")
+@router.callback_query(SCBatchFlow.sc_resume_input, F.data == "sc_resume:filter_back")
+async def on_sc_filter_back(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    tracks = data.get("sc_tracks", [])
+    filter_artists = data.get("sc_filter_artists") or None
+    await call.message.edit_text(
+        f"📥 Готов скачать <b>{len(tracks)}</b> треков.\n\nС какого трека начать?",
+        parse_mode="HTML",
+        reply_markup=sc_resume_keyboard(filter_artists=filter_artists, zip_mode=data.get("zip_mode", False)),
+    )
+    await state.set_state(SCBatchFlow.sc_resume_choice)
+
+
+@router.message(SCBatchFlow.filter_input)
+async def on_sc_filter_input(message: Message, state: FSMContext) -> None:
+    if not message.text:
+        return
+    query = message.text.strip()
+    data = await state.get_data()
+
+    original_tracks = data.get("sc_original_tracks") or data.get("sc_tracks", [])
+    matched = _filter_by_artist(original_tracks, query)
+    if not matched:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="← Назад", callback_data="sc_resume:filter_back")]
+        ])
+        msg = await message.answer(
+            f"😔 Исполнитель <b>{query}</b> не найден в плейлисте.\n\nПопробуй другое имя.",
+            parse_mode="HTML", reply_markup=kb,
+        )
+        set_active_msg(message.from_user.id, msg.message_id)
+        return
+
+    artists = list(data.get("sc_filter_artists") or [])
+    if query not in artists:
+        artists.append(query)
+
+    matched_keys: set[tuple] = set()
+    for a in artists:
+        for t in _filter_by_artist(original_tracks, a):
+            matched_keys.add((t.get("artist", ""), t.get("title", "")))
+    union_tracks = [t for t in original_tracks if (t.get("artist", ""), t.get("title", "")) in matched_keys]
+
+    await state.update_data(sc_tracks=union_tracks, sc_filter_artists=artists, sc_original_tracks=original_tracks)
+    msg = await message.answer(
+        f"✅ Найдено <b>{len(matched)}</b> треков исполнителя <b>{query}</b>. "
+        f"Всего в фильтре: <b>{len(union_tracks)}</b>.\n\nС какого трека начать?",
+        parse_mode="HTML",
+        reply_markup=sc_resume_keyboard(filter_artists=artists, zip_mode=data.get("zip_mode", False)),
+    )
+    set_active_msg(message.from_user.id, msg.message_id)
+    await state.set_state(SCBatchFlow.sc_resume_choice)
+
+
+@router.callback_query(SCBatchFlow.sc_resume_choice, F.data.startswith("sc_resume:rm_artist:"))
+async def on_sc_rm_artist(call: CallbackQuery, state: FSMContext) -> None:
+    try:
+        idx = int(call.data.split(":")[-1])
+    except (ValueError, IndexError):
+        await call.answer()
+        return
+
+    data = await state.get_data()
+    artists = list(data.get("sc_filter_artists") or [])
+    original_tracks = data.get("sc_original_tracks") or data.get("sc_tracks", [])
+
+    if 0 <= idx < len(artists):
+        artists.pop(idx)
+
+    if artists:
+        matched_keys: set[tuple] = set()
+        for a in artists:
+            for t in _filter_by_artist(original_tracks, a):
+                matched_keys.add((t.get("artist", ""), t.get("title", "")))
+        union_tracks = [t for t in original_tracks if (t.get("artist", ""), t.get("title", "")) in matched_keys]
+    else:
+        union_tracks = list(original_tracks)
+
+    await state.update_data(sc_tracks=union_tracks, sc_filter_artists=artists)
+    await call.message.edit_text(
+        f"📥 Готов скачать <b>{len(union_tracks)}</b> треков.\n\nС какого трека начать?",
+        parse_mode="HTML",
+        reply_markup=sc_resume_keyboard(filter_artists=artists or None, zip_mode=data.get("zip_mode", False)),
+    )
+
+
+@router.callback_query(SCBatchFlow.sc_resume_choice, F.data == "sc_resume:toggle_zip")
+async def on_sc_toggle_zip(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    zip_mode = not data.get("zip_mode", False)
+    await state.update_data(zip_mode=zip_mode)
+    filter_artists = data.get("sc_filter_artists") or None
+    await call.message.edit_reply_markup(
+        reply_markup=sc_resume_keyboard(filter_artists=filter_artists, zip_mode=zip_mode)
+    )
+    await call.answer()
+
+
+@router.message(SCBatchFlow.track_selection)
+async def on_tsel_search(message: Message, state: FSMContext) -> None:
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    if not message.text:
+        return
+
+    query = message.text.strip()
+    data = await state.get_data()
+    all_tracks = data.get("sc_tracks", [])
+    selected = data.get("tsel_selected", [])
+    selected_keys = {_tsel_key(t) for t in selected}
+    results = _search_in_playlist(query, all_tracks)
+
+    artist_all = None
+    if results:
+        counts = Counter(t.get("artist", "") for t in results)
+        top_artist, top_count = counts.most_common(1)[0]
+        if top_count >= 2:
+            full_count = sum(
+                1 for t in all_tracks
+                if (t.get("artist") or "").lower() == top_artist.lower()
+            )
+            artist_all = [top_artist, full_count]
+
+    await state.update_data(tsel_results=results, tsel_query=query, tsel_artist_all=artist_all)
+
+    if not results:
+        text = f"🔍 По запросу <b>«{query}»</b> ничего не найдено.\n\nПопробуй другой запрос."
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="← К поиску", callback_data="tsel:back_panel")]
+        ])
+    else:
+        text = _tsel_results_text(query, results, selected_keys)
+        kb = tsel_results_keyboard(results, selected_keys, artist_all, len(selected))
+
+    msg_id = data.get("tsel_msg_id")
+    if msg_id:
+        try:
+            await message.bot.edit_message_text(
+                text, chat_id=message.chat.id, message_id=msg_id,
+                parse_mode="HTML", reply_markup=kb,
+            )
+            return
+        except Exception:
+            pass
+    new_msg = await message.answer(text, parse_mode="HTML", reply_markup=kb)
+    set_active_msg(message.from_user.id, new_msg.message_id)
+    await state.update_data(tsel_msg_id=new_msg.message_id)
+
+
+@router.callback_query(SCBatchFlow.track_selection, F.data.startswith("tsel:add:"))
+async def on_tsel_add(call: CallbackQuery, state: FSMContext) -> None:
+    idx = int(call.data.split(":")[-1])
+    data = await state.get_data()
+    results = data.get("tsel_results", [])
+    selected = list(data.get("tsel_selected", []))
+    if idx >= len(results):
+        await call.answer()
+        return
+    track = results[idx]
+    key = _tsel_key(track)
+    selected_keys = {_tsel_key(t) for t in selected}
+    if key not in selected_keys:
+        selected.append(track)
+        await state.update_data(tsel_selected=selected)
+        selected_keys.add(key)
+        await call.answer("✅ Добавлено")
+    else:
+        await call.answer("Уже в списке")
+    query = data.get("tsel_query", "")
+    artist_all = data.get("tsel_artist_all")
+    try:
+        await call.message.edit_text(
+            _tsel_results_text(query, results, selected_keys),
+            parse_mode="HTML",
+            reply_markup=tsel_results_keyboard(results, selected_keys, artist_all, len(selected)),
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(SCBatchFlow.track_selection, F.data.startswith("tsel:rem:"))
+async def on_tsel_rem(call: CallbackQuery, state: FSMContext) -> None:
+    idx = int(call.data.split(":")[-1])
+    data = await state.get_data()
+    results = data.get("tsel_results", [])
+    selected = list(data.get("tsel_selected", []))
+    if idx >= len(results):
+        await call.answer()
+        return
+    key = _tsel_key(results[idx])
+    selected = [t for t in selected if _tsel_key(t) != key]
+    await state.update_data(tsel_selected=selected)
+    selected_keys = {_tsel_key(t) for t in selected}
+    await call.answer("❌ Удалено")
+    query = data.get("tsel_query", "")
+    artist_all = data.get("tsel_artist_all")
+    try:
+        await call.message.edit_text(
+            _tsel_results_text(query, results, selected_keys),
+            parse_mode="HTML",
+            reply_markup=tsel_results_keyboard(results, selected_keys, artist_all, len(selected)),
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(SCBatchFlow.track_selection, F.data == "tsel:add_all")
+async def on_tsel_add_all(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    all_tracks = data.get("sc_tracks", [])
+    selected = list(data.get("tsel_selected", []))
+    artist_all = data.get("tsel_artist_all")
+    if not artist_all:
+        await call.answer("Нет данных об артисте.", show_alert=True)
+        return
+    artist_name = artist_all[0]
+    selected_keys = {_tsel_key(t) for t in selected}
+    added = 0
+    for t in all_tracks:
+        if (t.get("artist") or "").lower() == artist_name.lower():
+            if _tsel_key(t) not in selected_keys:
+                selected.append(t)
+                selected_keys.add(_tsel_key(t))
+                added += 1
+    await state.update_data(tsel_selected=selected)
+    await call.answer(f"✅ Добавлено {added} треков")
+    total = len(all_tracks)
+    try:
+        await call.message.edit_text(
+            _tsel_panel_text(len(selected), total),
+            parse_mode="HTML",
+            reply_markup=tsel_panel_keyboard(len(selected)),
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(SCBatchFlow.track_selection, F.data.startswith("tsel:show_sel:"))
+async def on_tsel_show_sel(call: CallbackQuery, state: FSMContext) -> None:
+    page = int(call.data.split(":")[-1])
+    data = await state.get_data()
+    selected = data.get("tsel_selected", [])
+    if not selected:
+        await call.answer("Список пуст.", show_alert=True)
+        return
+    try:
+        await call.message.edit_text(
+            _tsel_sel_text(selected, page),
+            parse_mode="HTML",
+            reply_markup=tsel_selected_keyboard(selected, page),
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(SCBatchFlow.track_selection, F.data.startswith("tsel:rem_sel:"))
+async def on_tsel_rem_sel(call: CallbackQuery, state: FSMContext) -> None:
+    idx = int(call.data.split(":")[-1])
+    data = await state.get_data()
+    selected = list(data.get("tsel_selected", []))
+    if idx >= len(selected):
+        await call.answer()
+        return
+    removed = selected.pop(idx)
+    await state.update_data(tsel_selected=selected)
+    await call.answer(f"❌ {removed.get('title', '?')}")
+    total = len(data.get("sc_tracks", []))
+    if not selected:
+        try:
+            await call.message.edit_text(
+                _tsel_panel_text(0, total),
+                parse_mode="HTML",
+                reply_markup=tsel_panel_keyboard(0),
+            )
+        except Exception:
+            pass
+        return
+    page_size = 8
+    page = idx // page_size
+    if page * page_size >= len(selected):
+        page = max(0, page - 1)
+    try:
+        await call.message.edit_text(
+            _tsel_sel_text(selected, page),
+            parse_mode="HTML",
+            reply_markup=tsel_selected_keyboard(selected, page),
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(SCBatchFlow.track_selection, F.data.startswith("tsel:sel_page:"))
+async def on_tsel_sel_page(call: CallbackQuery, state: FSMContext) -> None:
+    page = int(call.data.split(":")[-1])
+    data = await state.get_data()
+    selected = data.get("tsel_selected", [])
+    try:
+        await call.message.edit_text(
+            _tsel_sel_text(selected, page),
+            parse_mode="HTML",
+            reply_markup=tsel_selected_keyboard(selected, page),
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(SCBatchFlow.track_selection, F.data == "tsel:back_panel")
+async def on_tsel_back_panel(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    selected = data.get("tsel_selected", [])
+    total = len(data.get("sc_tracks", []))
+    try:
+        await call.message.edit_text(
+            _tsel_panel_text(len(selected), total),
+            parse_mode="HTML",
+            reply_markup=tsel_panel_keyboard(len(selected)),
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(SCBatchFlow.track_selection, F.data == "tsel:confirm")
+async def on_tsel_confirm(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    selected = data.get("tsel_selected", [])
+    if not selected:
+        await call.answer("Выбери хотя бы один трек.", show_alert=True)
+        return
+    user_id = call.from_user.id
+    if user_id in _cancel_events:
+        await call.answer("⚠️ У тебя уже идёт скачивание.", show_alert=True)
+        return
+    await state.update_data(sc_tracks=selected)
+    await _try_start_or_queue(
+        call, state, user_id, call.from_user.username, selected, 0,
+        f"▶️ Начинаю скачивание <b>{len(selected)}</b> выбранных треков…",
+    )
+
+
+@router.callback_query(SCBatchFlow.track_selection, F.data == "tsel:cancel")
+async def on_tsel_cancel(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    tracks = data.get("sc_tracks", [])
+    filter_artists = data.get("sc_filter_artists") or None
+    await call.message.edit_text(
+        f"📥 Готов скачать <b>{len(tracks)}</b> треков.\n\nС какого трека начать?",
+        parse_mode="HTML",
+        reply_markup=sc_resume_keyboard(filter_artists=filter_artists, zip_mode=data.get("zip_mode", False)),
+    )
+    await state.set_state(SCBatchFlow.sc_resume_choice)
+
+
+async def _run_batch_download(
+    progress_msg: Message,
+    state: FSMContext,
+    user_id: int,
+    username: str | None,
+    tracks: list[dict],
+    start_idx: int,
+) -> None:
+    await _batch_semaphore.acquire()
+    cancel_event = asyncio.Event()
+    _cancel_events[user_id] = cancel_event
+    _batch_progress_ids[user_id] = progress_msg.message_id
+
+    _state_data = await state.get_data()
+    zip_mode: bool = _state_data.get("zip_mode", False)
+    zip_collected: list[tuple[str, str, str]] = []
+
+    total = len(tracks)
+    not_found: list[str] = []
+    failed_tracks: list[dict] = []
+    downloaded_count = 0
+    cache_hits_count = 0
+    sc_error_count = 0
+    yt_error_count = 0
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    await update_batch_live(user_id, username, {
+        "started_at": started_at,
+        "total": total,
+        "current_idx": start_idx,
+        "current_track": "—",
+        "downloaded": 0,
+        "failed": [],
+        "status": "running",
+    })
+
+    dl_sem = asyncio.Semaphore(_BATCH_INNER_CONCURRENCY)
+    track_slice = tracks[start_idx:]
+    prefetch_window: deque[tuple[dict, asyncio.Task]] = deque()
+    next_to_spawn = 0
+
+    def _fill_prefetch_window() -> None:
+        nonlocal next_to_spawn
+        while next_to_spawn < len(track_slice) and len(prefetch_window) < _BATCH_PREFETCH:
+            t = track_slice[next_to_spawn]
+            prefetch_window.append((
+                t,
+                asyncio.create_task(_fetch_track(t, user_id, progress_msg.bot, dl_sem=dl_sem, skip_cache=zip_mode)),
+            ))
+            next_to_spawn += 1
+
+    _fill_prefetch_window()
+
+    try:
+        for task_idx in range(len(track_slice)):
+            i = start_idx + task_idx + 1
+
+            if cancel_event.is_set():
+                break
+
+            track, task = prefetch_window.popleft()
+            artist = (track.get("artist") or "").strip()
+            title = (track.get("title") or "").strip()
+
+            await update_batch_live(user_id, username, {
+                "started_at": started_at,
+                "total": total,
+                "current_idx": i,
+                "current_track": f"{artist} — {title}",
+                "downloaded": downloaded_count,
+                "failed": not_found,
+                "status": "running",
+            })
+
+            if zip_mode:
+                try:
+                    await progress_msg.edit_text(
+                        f"📦 {_progress_bar(i - 1, total)} — ⬇️ {i}/{total}: {artist} — {title}…",
+                        reply_markup=sc_stop_keyboard(),
+                    )
+                except Exception:
+                    pass
+
+            try:
+                r: _TrackFetchResult = await asyncio.wait_for(task, timeout=300)
+            except asyncio.TimeoutError:
+                log.warning("SC batch _fetch_track TIMEOUT '%s — %s'", artist, title)
+                not_found.append(f"{artist} — {title}")
+                failed_tracks.append(track)
+                _fill_prefetch_window()
+                continue
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                log.warning("SC batch _fetch_track exception '%s — %s': %s", artist, title, e)
+                not_found.append(f"{artist} — {title}")
+                failed_tracks.append(track)
+                _fill_prefetch_window()
+                continue
+            _fill_prefetch_window()
+
+            sc_error_count += r.sc_errors
+            yt_error_count += r.yt_errors
+
+            if r.not_found:
+                not_found.append(f"{r.artist} — {r.title}")
+                failed_tracks.append(track)
+                continue
+
+            if zip_mode:
+                if r.path:
+                    zip_collected.append((r.artist, r.title, r.path))
+                downloaded_count += 1
+                try:
+                    await progress_msg.edit_text(
+                        f"📦 {_progress_bar(i, total)} — {r.artist} — {r.title}",
+                        reply_markup=sc_stop_keyboard(),
+                    )
+                except Exception:
+                    pass
+                if r.cover_path:
+                    try:
+                        os.remove(r.cover_path)
+                    except OSError:
+                        pass
+            else:
+                if r.cached_file_id:
+                    try:
+                        sent_msg = await progress_msg.answer_audio(
+                            audio=r.cached_file_id,
+                            title=r.title,
+                            performer=r.artist,
+                            reply_markup=track_feedback_keyboard(r.cache_key) if r.cache_key else None,
+                        )
+                        if r.cache_key:
+                            await remember_delivered_track(
+                                state, sent_msg, {"artist": artist, "title": title, "duration": track.get("duration")},
+                                r.source_url, r.cached_file_id,
+                            )
+                        asyncio.create_task(log_track_sent(
+                            user_id, r.cached_file_id, r.artist, r.title, "sc",
+                            sent_msg.audio.duration if sent_msg and sent_msg.audio else r.duration,
+                            sent_msg.audio.thumbnail.file_id if sent_msg and sent_msg.audio and sent_msg.audio.thumbnail else None,
+                            message_id=sent_msg.message_id if sent_msg else None,
+                        ))
+                        downloaded_count += 1
+                        cache_hits_count += 1
+                        try:
+                            await progress_msg.edit_text(
+                                f"⚡ {_progress_bar(i, total)} — {r.artist} — {r.title}",
+                                reply_markup=sc_stop_keyboard(),
+                            )
+                        except Exception:
+                            pass
+                        continue
+                    except Exception as e:
+                        log.warning("SC batch send_audio (cache) failed '%s': %s", r.cache_key, e)
+                        if r.cache_key:
+                            await delete_cached_file_id(r.cache_key)
+                        try:
+                            r = await _fetch_track(
+                                track, user_id, progress_msg.bot,
+                                dl_sem=asyncio.Semaphore(1),
+                            )
+                            if r.not_found or not r.path:
+                                not_found.append(f"{artist} — {title}")
+                                failed_tracks.append(track)
+                                continue
+                        except Exception:
+                            not_found.append(f"{artist} — {title}")
+                            failed_tracks.append(track)
+                            continue
+
+                _s3_key_batch: str | None = None
+                if r.path:
+                    try:
+                        _s3_key_batch = await _s3.upload_if_needed(r.path)
+                    except Exception as _s3_be:
+                        log.warning("S3 batch upload failed: %s", _s3_be)
+                sent = False
+                try:
+                    actual_dur = r.meta.get("duration") or r.duration or None
+                    sent_msg = await progress_msg.answer_audio(
+                        audio=FSInputFile(r.path, filename=_safe_audio_filename(r.artist, r.title, r.path)),
+                        title=r.title or r.meta.get("title"),
+                        performer=r.artist or r.meta.get("artist"),
+                        duration=actual_dur,
+                        thumbnail=FSInputFile(r.cover_path) if r.cover_path else None,
+                        reply_markup=track_feedback_keyboard(r.cache_key) if r.cache_key else None,
+                    )
+                    sent = True
+                    downloaded_count += 1
+                    if sent_msg and sent_msg.audio and r.cache_key and is_duration_compatible(
+                        r.track.get("duration"), actual_dur, provider=r.provider
+                    ):
+                        await save_cached_file_id(
+                            r.cache_key,
+                            sent_msg.audio.file_id,
+                            "batch",
+                            artist=r.artist,
+                            title=r.title,
+                            duration=actual_dur,
+                            provider=r.provider,
+                            source_url=r.source_url,
+                        )
+                    if sent_msg and sent_msg.audio:
+                        if r.cache_key:
+                            await remember_delivered_track(
+                                state, sent_msg, {"artist": artist, "title": title, "duration": track.get("duration")},
+                                r.source_url, sent_msg.audio.file_id,
+                            )
+                        asyncio.create_task(log_track_sent(
+                            user_id, sent_msg.audio.file_id, r.artist, r.title, "sc",
+                            r.meta.get("duration") or r.duration,
+                            sent_msg.audio.thumbnail.file_id if sent_msg.audio.thumbnail else None,
+                            message_id=sent_msg.message_id,
+                            object_key=_s3_key_batch,
+                        ))
+                except Exception as e:
+                    log.warning("SC batch send_audio failed '%s — %s': %s", r.artist, r.title, e)
+                    not_found.append(f"{r.artist} — {r.title}")
+                    failed_tracks.append(track)
+                finally:
+                    if r.path:
+                        try:
+                            os.remove(r.path)
+                        except OSError:
+                            pass
+                    if r.cover_path:
+                        try:
+                            os.remove(r.cover_path)
+                        except OSError:
+                            pass
+
+                if sent:
+                    try:
+                        await progress_msg.edit_text(
+                            f"⏳ {_progress_bar(i, total)} — {r.artist} — {r.title}",
+                            reply_markup=sc_stop_keyboard(),
+                        )
+                    except Exception:
+                        pass
+
+        if zip_mode and zip_collected:
+            await _send_as_zip(progress_msg, zip_collected)
+
+    finally:
+        remaining_tasks = [t for _, t in prefetch_window]
+        for pt in remaining_tasks:
+            if not pt.done():
+                pt.cancel()
+        if remaining_tasks:
+            window_results = await asyncio.gather(*remaining_tasks, return_exceptions=True)
+            for res in window_results:
+                if isinstance(res, _TrackFetchResult):
+                    for p in (res.path, res.cover_path):
+                        if p:
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+        for _, _, _zp in zip_collected:
+            try:
+                os.remove(_zp)
+            except OSError:
+                pass
+        _cancel_events.pop(user_id, None)
+        _batch_progress_ids.pop(user_id, None)
+        _batch_semaphore.release()
+
+    asyncio.create_task(_process_queue())
+
+    if sc_error_count >= 3:
+        asyncio.create_task(notify_admin_sc_error(
+            progress_msg.bot, user_id, username,
+            f"Батч: {sc_error_count} из {total} треков не скачались с SC",
+        ))
+
+    if yt_error_count >= 3 and settings.ADMIN_ID:
+        asyncio.create_task(progress_msg.bot.send_message(
+            settings.ADMIN_ID,
+            f"⚠️ <b>YouTube: ошибки при батч-скачивании</b>\n\n"
+            f"👤 {'@' + username if username else f'#{user_id}'}\n"
+            f"❌ {yt_error_count} из {total} треков не скачались с YouTube.\n\n"
+            f"Возможно: бан по IP, требование куки или недоступность видео.",
+            parse_mode="HTML",
+        ))
+
+    batch_result = "stopped" if cancel_event.is_set() else "success"
+    await log_event(user_id, username, "sc_batch", batch_result,
+                    track_count=downloaded_count, detail=f"not_found:{len(not_found)}")
+
+    await update_batch_live(user_id, username, {
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "total": total,
+        "current_idx": total,
+        "current_track": "—",
+        "downloaded": downloaded_count,
+        "failed": not_found,
+        "status": "stopped" if cancel_event.is_set() else "done",
+    })
+
+    for track_name in not_found:
+        await log_event(user_id, username, "sc_track_fail", "error", detail=track_name)
+
+    summary = "⛔ Скачивание остановлено." if cancel_event.is_set() else ("📦 Архив отправлен!" if zip_mode else "✅ Плейлист скачан!")
+    summary += f"\n\n📊 Скачано: {downloaded_count}/{total}"
+    if cache_hits_count:
+        summary += f"  ·  ⚡ {cache_hits_count} из кэша"
+    if not_found:
+        nf_list = "\n".join(not_found[:20])
+        summary += f"\n❌ Не найдено нигде ({len(not_found)}):\n{nf_list}"
+        if len(not_found) > 20:
+            summary += f"\n...и ещё {len(not_found) - 20}"
+
+    retry_rows = []
+    retry_data = {"tracks": failed_tracks, "zip_mode": zip_mode}
+    if failed_tracks:
+        retry_rows = [[InlineKeyboardButton(
+            text=f"🔄 Повторить не найденные ({len(failed_tracks)})", callback_data="sc:retry_batch",
+        )]]
+    retry_keyboard = InlineKeyboardMarkup(inline_keyboard=retry_rows)
+    try:
+        if retry_rows:
+            await save_message_context(state, "batch-retry", progress_msg.message_id, retry_data)
+        try:
+            await progress_msg.edit_text(summary, reply_markup=retry_keyboard)
+        except Exception:
+            sent = await progress_msg.answer(summary)
+            if retry_rows:
+                await save_message_context(state, "batch-retry", sent.message_id, retry_data)
+                await sent.edit_reply_markup(reply_markup=retry_keyboard)
+    finally:
+        if await state.get_state() == SCBatchFlow.sc_downloading.state:
+            await state.set_state(None)

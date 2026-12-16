@@ -3,7 +3,7 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     volumes:
-      - /mnt/Storage/zgrnk_data/music-bot/music-export-bot/redis_data:/data
+      - ./redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -11,28 +11,19 @@ services:
       retries: 5
 
   bot:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
     image: music-export-bot:latest
     restart: unless-stopped
+    network_mode: host
     depends_on:
       redis:
         condition: service_healthy
+    env_file:
+      - .env
     volumes:
-      - /mnt/Storage/zgrnk_data/music-bot/music-export-bot/logs:/app/logs
-      - /mnt/Storage/zgrnk_data/music-bot/music-export-bot/sc_cookies.txt:/app/sc_cookies.txt:ro
-      # Local Bot API file storage — required for audio streaming
-      - /var/lib/telegram-bot-api:/var/lib/telegram-bot-api:ro
-    environment:
-      BOT_TOKEN: ${BOT_TOKEN}
-      REDIS_URL: redis://redis:6379/0
-      SC_COOKIE_FILE: /app/sc_cookies.txt
-      LOCAL_API_URL: ${LOCAL_API_URL:-}
-
-  dashboard:
-    image: music-export-bot:latest
-    command: streamlit run dashboard.py --server.port=8501 --server.address=0.0.0.0
-    ports:
-      - "8501:8501"
-    volumes:
-      - /mnt/Storage/zgrnk_data/music-bot/music-export-bot/logs:/app/logs
-    restart: unless-stopped
+      - ./covers:/app/miniapp_dist/covers
+      - ./sc_cookies.txt:/app/sc_cookies.txt
+      - ./yt_cookies.txt:/app/yt_cookies.txt
+      - /root/tg-bot-api-data:/var/lib/telegram-bot-api:ro

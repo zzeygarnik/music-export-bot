@@ -345,9 +345,9 @@ class SecurityHttpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         # IDOR: user B cannot stream/thumb/update user A's file
         with patch.object(app_main.db, "is_banned", AsyncMock(return_value=False)), \
              patch.object(app_main.db, "user_owns_file", AsyncMock(return_value=False)):
-            r_s = await self.client.get("/api/player/stream/secret_fid", params={"tma": init_b})
+            r_s = await self.client.get("/api/player/stream/secret_fid", headers={"X-Tg-Init-Data": init_b})
             self.assertEqual(r_s.status, 403)
-            r_t = await self.client.get("/api/player/thumb/secret_fid", params={"tma": init_b})
+            r_t = await self.client.get("/api/player/thumb/secret_fid", headers={"X-Tg-Init-Data": init_b})
             self.assertEqual(r_t.status, 403)
             r_m = await self.client.post(
                 "/api/player/tracks/secret_fid/meta",
@@ -365,7 +365,7 @@ class SecurityHttpIntegrationTests(unittest.IsolatedAsyncioTestCase):
              patch("aiohttp.ClientSession.get", side_effect=OSError("blocked in test")):
             r_th = await self.client.get(
                 "/api/player/thumb/owned_fid",
-                params={"tma": init_a},
+                headers={"X-Tg-Init-Data": init_a},
                 allow_redirects=False,
             )
             self.assertEqual(r_th.status, 404)

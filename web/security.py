@@ -222,15 +222,15 @@ async def resolve_player_session(redis, sid: str) -> int | None:
 async def authenticate_player_request(
     request: aiohttp_web.Request,
     *,
-    allow_query_tma: bool = True,
+    allow_query_tma: bool = False,
     media: bool = False,
 ) -> tuple[int | None, aiohttp_web.Response | None]:
     """Authenticate a Mini App request, enforce ban check and per-user rate limit.
 
     Auth precedence:
-      1. HttpOnly player_session cookie (Redis-backed, for Stage 3 migration)
+      1. HttpOnly player_session cookie (Redis-backed)
       2. X-Tg-Init-Data header
-      3. ?tma= query string (when allow_query_tma=True, backwards-compatible for existing build)
+      3. ?tma= query string only when explicitly enabled (retired in Stage 3)
     """
     user_id: int | None = None
     sid = request.cookies.get(PLAYER_SESSION_COOKIE, "")

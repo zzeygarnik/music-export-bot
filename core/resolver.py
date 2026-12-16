@@ -14,7 +14,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from rapidfuzz import fuzz
+from rapidfuzz import fuzz, utils as rf_utils
 
 from core import sc_downloader
 from core.sc_downloader import SCBanError, SCResult
@@ -197,13 +197,16 @@ def is_fuzzy_cache_match(req_artist: str, req_title: str, hit: dict) -> bool:
 
     clean_req = strip_artist_prefix(req_artist, req_title).lower()
     clean_hit = strip_artist_prefix(hit_artist, hit_title).lower()
-    if fuzz.ratio(clean_req, clean_hit) < 75:
+    if fuzz.ratio(clean_req, clean_hit, processor=rf_utils.default_process) < 75:
         return False
 
     if req_artist and hit_artist:
         a_low = req_artist.lower()
         ha_low = hit_artist.lower()
-        artist_score = max(fuzz.ratio(a_low, ha_low), fuzz.token_set_ratio(a_low, ha_low))
+        artist_score = max(
+            fuzz.ratio(a_low, ha_low, processor=rf_utils.default_process),
+            fuzz.token_set_ratio(a_low, ha_low, processor=rf_utils.default_process),
+        )
         if artist_score < 75:
             return False
 
@@ -233,13 +236,19 @@ def score_candidate(
     req_full = f"{clean_req_artist} {clean_req_title}".strip()
     cand_full = f"{cand_artist_clean} {cand_title_clean}".strip()
 
-    full_sort = fuzz.token_sort_ratio(req_full, cand_full)
-    title_sim = fuzz.ratio(clean_req_title, cand_title_clean) if clean_req_title else 0.0
-    title_in_raw = fuzz.partial_ratio(clean_req_title, cand.title.lower()) if (clean_req_title and len(cand.title) >= len(clean_req_title)) else 0.0
+    full_sort = fuzz.token_sort_ratio(req_full, cand_full, processor=rf_utils.default_process)
+    title_sim = (
+        fuzz.ratio(clean_req_title, cand_title_clean, processor=rf_utils.default_process)
+        if clean_req_title else 0.0
+    )
+    title_in_raw = (
+        fuzz.partial_ratio(clean_req_title, cand.title.lower(), processor=rf_utils.default_process)
+        if (clean_req_title and len(cand.title) >= len(clean_req_title)) else 0.0
+    )
     artist_sim = (
         max(
-            fuzz.ratio(clean_req_artist, cand_artist_clean),
-            fuzz.token_set_ratio(clean_req_artist, cand_full),
+            fuzz.ratio(clean_req_artist, cand_artist_clean, processor=rf_utils.default_process),
+            fuzz.token_set_ratio(clean_req_artist, cand_full, processor=rf_utils.default_process),
         )
         if clean_req_artist
         else 75.0
@@ -390,10 +399,14 @@ class TrackResolver:
                 score = score_candidate(artist, title or query, expected, result, provider=provider.name)
                 if not title:
                     match = fuzz.token_set_ratio(
-                        recording_text(query), recording_text(f"{result.artist} {result.title}")
+                        recording_text(query),
+                        recording_text(f"{result.artist} {result.title}"),
+                        processor=rf_utils.default_process,
                     )
                     if match >= 65:
                         rescue = match * 0.82
+                        if provider.name == "ytm":
+                            rescue += 3.0
                         if _has_unrequested_junk(query, f"{result.artist} {result.title}"):
                             rescue -= 35.0
                         if rescue >= 50.0:
