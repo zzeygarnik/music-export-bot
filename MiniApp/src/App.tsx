@@ -495,6 +495,7 @@ export default function App() {
         }
       }
       if (status === 404 || status === 410) {
+        audioEngine.evictPrefetch(trackId);
         setTracks((prev) => prev.filter((t) => t.id !== trackId));
         setQueueIds((prev) => prev.filter((id) => id !== trackId));
         showToast('Трек недоступен и убран из списка');
@@ -696,6 +697,10 @@ export default function App() {
   // ------------------------------------------------------------------
   const executeDeleteTrack = useCallback(
     (fileId: string) => {
+      audioEngine.evictPrefetch(fileId);
+      if (nextShuffleIdRef.current === fileId) {
+        nextShuffleIdRef.current = null;
+      }
       if (playingTrackIdRef.current === fileId) {
         audioEngine.stop();
         userWantsPlayRef.current = false;

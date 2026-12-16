@@ -21,6 +21,8 @@ from web.security import authenticate_player_request
 log = logging.getLogger(__name__)
 
 _minio_uploading: set[str] = set()
+_STREAM_CHUNK_SIZE = 262144  # 256 KiB per read (cuts thread-hops 4x vs 64 KiB)
+_STREAM_CACHE_CONTROL = "private, max-age=604800, immutable"
 
 
 class InvalidRangeError(ValueError):
@@ -100,12 +102,34 @@ def _mime_from_path(path: str) -> str:
     }.get(ext, "audio/mpeg")
 
 
+def _sniff_audio_mime(head: bytes, fallback: str) -> str:
+    """Detect real audio container MIME from leading magic bytes.
+
+    Legacy MinIO uploads and extension-less Local Bot API files often carry
+    Content-Type: audio/mpeg even when the payload is an MP4/M4A container
+    (ftyp...), forcing browsers to probe/re-sniff before decoding.
+    """
+    if len(head) >= 8 and head[4:8] == b"ftyp":
+        return "audio/mp4"
+    if head.startswith(b"OggS"):
+        return "audio/ogg"
+    if head.startswith(b"fLaC"):
+        return "audio/flac"
+    if len(head) >= 12 and head.startswith(b"RIFF") and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "audio/webm"
+    if head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        return "audio/mpeg"
+    return fallback
+
+
 def _proxy_stream_headers(upstream_headers: dict, fallback_mime: str, range_header: str = "") -> dict:
     ct = upstream_headers.get("Content-Type", fallback_mime)
     headers: dict = {
         "Content-Type": ct,
         "Accept-Ranges": "bytes",
-        "Cache-Control": "no-cache",
+        "Cache-Control": _STREAM_CACHE_CONTROL,
     }
     for h in ("Content-Length", "Content-Range"):
         if h in upstream_headers:
@@ -181,7 +205,7 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
                 hdrs = {
                     "Content-Type": head.get("ContentType") or "audio/mpeg",
                     "Accept-Ranges": "bytes",
-                    "Cache-Control": "no-cache",
+                    "Cache-Control": _STREAM_CACHE_CONTROL,
                 }
                 if "ContentLength" in head:
                     hdrs["Content-Length"] = str(head["ContentLength"])
@@ -200,23 +224,33 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
                 raise
             _body = _s3_resp["Body"]
             try:
-                _status = 206 if ("ContentRange" in _s3_resp or range_header) else 200
+                _content_range = _s3_resp.get("ContentRange", "")
+                _status = 206 if (_content_range or range_header) else 200
+                _raw_ct = _s3_resp.get("ContentType") or "audio/mpeg"
+                _first_chunk: bytes | None = None
+                if not _content_range or _content_range.startswith("bytes 0-"):
+                    _first_chunk = await asyncio.to_thread(_body.read, _STREAM_CHUNK_SIZE)
+                    if _first_chunk:
+                        _raw_ct = _sniff_audio_mime(_first_chunk, _raw_ct)
                 _hdrs = {
-                    "Content-Type": _s3_resp.get("ContentType") or "audio/mpeg",
+                    "Content-Type": _raw_ct,
                     "Accept-Ranges": "bytes",
-                    "Cache-Control": "no-cache",
+                    "Cache-Control": _STREAM_CACHE_CONTROL,
                 }
-                if "ContentRange" in _s3_resp:
-                    _hdrs["Content-Range"] = _s3_resp["ContentRange"]
+                if _content_range:
+                    _hdrs["Content-Range"] = _content_range
                 if "ContentLength" in _s3_resp:
                     _hdrs["Content-Length"] = str(_s3_resp["ContentLength"])
                 _stream_resp = aiohttp_web.StreamResponse(status=_status, headers=_hdrs)
                 await _stream_resp.prepare(request)
-                while True:
-                    _chunk = await asyncio.to_thread(_body.read, 65536)
-                    if not _chunk:
-                        break
-                    await _stream_resp.write(_chunk)
+                if _first_chunk:
+                    await _stream_resp.write(_first_chunk)
+                if _first_chunk is None or _first_chunk:
+                    while True:
+                        _chunk = await asyncio.to_thread(_body.read, _STREAM_CHUNK_SIZE)
+                        if not _chunk:
+                            break
+                        await _stream_resp.write(_chunk)
                 return _stream_resp
             except (ConnectionResetError, asyncio.CancelledError):
                 return _stream_resp
@@ -371,41 +405,67 @@ async def _api_player_stream(request: aiohttp_web.Request) -> aiohttp_web.Stream
         if byte_range is not None:
             start, end = byte_range
             length = end - start + 1
-            hdrs = {
-                "Content-Type": mime,
-                "Content-Length": str(length),
-                "Content-Range": f"bytes {start}-{end}/{file_size}",
-                "Accept-Ranges": "bytes",
-                "Cache-Control": "no-cache",
-            }
             if is_head:
+                hdrs = {
+                    "Content-Type": mime,
+                    "Content-Length": str(length),
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": _STREAM_CACHE_CONTROL,
+                }
                 return aiohttp_web.Response(status=206, headers=hdrs)
-            resp = aiohttp_web.StreamResponse(status=206, headers=hdrs)
-            await resp.prepare(request)
             async with aiofiles.open(file_path, "rb") as f:
                 await f.seek(start)
                 remaining = length
+                first_chunk = b""
+                if start == 0 and remaining > 0:
+                    first_chunk = await f.read(min(_STREAM_CHUNK_SIZE, remaining))
+                    if first_chunk:
+                        mime = _sniff_audio_mime(first_chunk, mime)
+                        remaining -= len(first_chunk)
+                hdrs = {
+                    "Content-Type": mime,
+                    "Content-Length": str(length),
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": _STREAM_CACHE_CONTROL,
+                }
+                resp = aiohttp_web.StreamResponse(status=206, headers=hdrs)
+                await resp.prepare(request)
+                if first_chunk:
+                    await resp.write(first_chunk)
                 while remaining > 0:
-                    chunk = await f.read(min(65536, remaining))
+                    chunk = await f.read(min(_STREAM_CHUNK_SIZE, remaining))
                     if not chunk:
                         break
                     await resp.write(chunk)
                     remaining -= len(chunk)
             return resp
 
-        hdrs = {
-            "Content-Type": mime,
-            "Content-Length": str(file_size),
-            "Accept-Ranges": "bytes",
-            "Cache-Control": "no-cache",
-        }
         if is_head:
+            hdrs = {
+                "Content-Type": mime,
+                "Content-Length": str(file_size),
+                "Accept-Ranges": "bytes",
+                "Cache-Control": _STREAM_CACHE_CONTROL,
+            }
             return aiohttp_web.Response(status=200, headers=hdrs)
-        resp = aiohttp_web.StreamResponse(headers=hdrs)
-        await resp.prepare(request)
         async with aiofiles.open(file_path, "rb") as f:
-            while chunk := await f.read(65536):
-                await resp.write(chunk)
+            first_chunk = await f.read(_STREAM_CHUNK_SIZE)
+            if first_chunk:
+                mime = _sniff_audio_mime(first_chunk, mime)
+            hdrs = {
+                "Content-Type": mime,
+                "Content-Length": str(file_size),
+                "Accept-Ranges": "bytes",
+                "Cache-Control": _STREAM_CACHE_CONTROL,
+            }
+            resp = aiohttp_web.StreamResponse(headers=hdrs)
+            await resp.prepare(request)
+            if first_chunk:
+                await resp.write(first_chunk)
+                while chunk := await f.read(_STREAM_CHUNK_SIZE):
+                    await resp.write(chunk)
         return resp
 
     req_headers = {"Range": range_header} if range_header else {}

@@ -347,6 +347,48 @@ class Stage3PlayerHttpTests(unittest.IsolatedAsyncioTestCase):
         r_trav = await self.client.get("/player/icons/..%2findex.html")
         self.assertEqual(r_trav.status, 404)
 
+    async def test_stream_sniffs_legacy_mp4_mime_and_sets_immutable_cache(self) -> None:
+        from unittest.mock import MagicMock
+        from utils import s3 as _s3
+
+        init_a = make_init_data(101, auth_date=int(time.time()))
+        mp4_payload = b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00isomiso2mp41"
+
+        class _FakeBody:
+            def __init__(self, data: bytes) -> None:
+                self._chunks = [data, b""]
+            def read(self, _n: int) -> bytes:
+                return self._chunks.pop(0)
+            def close(self) -> None:
+                pass
+
+        fake_client = MagicMock()
+        fake_client.get_object.return_value = {
+            "Body": _FakeBody(mp4_payload),
+            "ContentLength": len(mp4_payload),
+            "ContentType": "audio/mpeg",  # legacy wrong MIME stored in MinIO
+            "ContentRange": f"bytes 0-{len(mp4_payload) - 1}/{len(mp4_payload)}",
+        }
+
+        with patch.object(db, "is_banned", AsyncMock(return_value=False)), \
+             patch.object(db, "user_owns_file", AsyncMock(return_value=True)), \
+             patch.object(db, "get_object_key", AsyncMock(return_value="legacy_m4a_key")), \
+             patch.object(_s3, "_client", return_value=fake_client):
+            r = await self.client.get(
+                "/api/player/stream/legacy_m4a",
+                headers={"X-Tg-Init-Data": init_a, "Range": "bytes=0-31"},
+            )
+            self.assertEqual(r.status, 206)
+            self.assertEqual(r.headers.get("Content-Type"), "audio/mp4")
+            self.assertEqual(r.headers.get("Cache-Control"), "private, max-age=604800, immutable")
+            self.assertEqual(await r.read(), mp4_payload)
+
+        # Unit checks for magic-byte sniffer
+        self.assertEqual(streaming._sniff_audio_mime(b"OggS\x00\x02rest", "audio/mpeg"), "audio/ogg")
+        self.assertEqual(streaming._sniff_audio_mime(b"fLaC\x00\x00rest", "audio/mpeg"), "audio/flac")
+        self.assertEqual(streaming._sniff_audio_mime(b"ID3\x03\x00rest", "audio/mp4"), "audio/mpeg")
+        self.assertEqual(streaming._sniff_audio_mime(b"unknown-data", "audio/mp4"), "audio/mp4")
+
     async def test_failed_dashboard_login_alerts_admin_with_escaped_fields(self) -> None:
         import asyncio
         security.login_limiter.clear()
