@@ -31,10 +31,14 @@ import { PlaylistSheet } from './components/PlaylistSheet';
 import { PlaylistsView } from './components/PlaylistsView';
 import { TrackItem } from './components/TrackItem';
 
+const SKIP_DELETE_CONFIRM_KEY = 'zgrnk_skip_delete_confirm';
+
 interface ConfirmState {
   message: string;
   confirmLabel: string;
   onConfirm: () => void;
+  secondaryLabel?: string;
+  onSecondaryConfirm?: () => void;
 }
 
 function isStandaloneMode(): boolean {
@@ -91,16 +95,23 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => setToastMsg(null), 2800);
   }, []);
 
-  const askConfirm = useCallback((message: string, confirmLabel: string, onConfirm: () => void) => {
-    const tg = window.Telegram?.WebApp;
-    if (tg?.showConfirm && getInitData()) {
-      tg.showConfirm(message, (ok) => {
-        if (ok) onConfirm();
+  const askConfirm = useCallback(
+    (
+      message: string,
+      confirmLabel: string,
+      onConfirm: () => void,
+      secondary?: { label: string; onConfirm: () => void },
+    ) => {
+      setConfirmState({
+        message,
+        confirmLabel,
+        onConfirm,
+        secondaryLabel: secondary?.label,
+        onSecondaryConfirm: secondary?.onConfirm,
       });
-      return;
-    }
-    setConfirmState({ message, confirmLabel, onConfirm });
-  }, []);
+    },
+    [],
+  );
 
   const tracksById = useMemo(() => {
     const map = new Map<string, Track>();
@@ -721,16 +732,45 @@ export default function App() {
       );
       hapticNotify('warning');
       showToast('Трек удалён из библиотеки');
-      deleteTrackApi(fileId).catch(() => {});
+      deleteTrackApi(fileId)
+        .then((ok) => {
+          if (!ok) showToast('Не удалось удалить трек на сервере');
+        })
+        .catch(() => {
+          showToast('Не удалось удалить трек на сервере');
+        });
     },
     [showToast],
   );
 
   const requestDeleteTrack = useCallback(
     (track: Track) => {
-      askConfirm(`Удалить «${track.title}» из библиотеки?`, 'Удалить', () => {
+      let skipConfirm = false;
+      try {
+        skipConfirm = localStorage.getItem(SKIP_DELETE_CONFIRM_KEY) === '1';
+      } catch {
+        // ignore storage restrictions
+      }
+      if (skipConfirm) {
         executeDeleteTrack(track.id);
-      });
+        return;
+      }
+      askConfirm(
+        `Удалить «${track.title}» из библиотеки?`,
+        'Удалить',
+        () => executeDeleteTrack(track.id),
+        {
+          label: 'Да, и больше не спрашивать',
+          onConfirm: () => {
+            try {
+              localStorage.setItem(SKIP_DELETE_CONFIRM_KEY, '1');
+            } catch {
+              // ignore storage restrictions
+            }
+            executeDeleteTrack(track.id);
+          },
+        },
+      );
     },
     [askConfirm, executeDeleteTrack],
   );
@@ -914,7 +954,7 @@ export default function App() {
             </button>
           )}
         </div>
-        <div className="text-2xl font-black bg-gradient-to-r from-primary to-secondary-container bg-clip-text text-transparent tracking-tight">
+        <div className="text-2xl font-black text-on-surface tracking-tight">
           ZGRNK Music
         </div>
         <div className="w-10 flex justify-end">
@@ -1126,28 +1166,45 @@ export default function App() {
           onClick={() => setConfirmState(null)}
         >
           <div
-            className="w-full max-w-sm bg-surface-container-high rounded-2xl p-5 flex flex-col gap-4 border border-white/10"
+            className="w-full max-w-sm bg-surface-container-high rounded-2xl p-5 flex flex-col gap-3 border border-white/10"
             onClick={(e) => e.stopPropagation()}
           >
-            <p className="text-base font-semibold text-on-surface text-center">{confirmState.message}</p>
-            <div className="flex gap-3">
+            <p className="text-base font-semibold text-on-surface text-center leading-snug break-words">
+              {confirmState.message}
+            </p>
+            <div className="flex gap-3 pt-1">
               <button
+                type="button"
                 onClick={() => setConfirmState(null)}
-                className="flex-1 py-2.5 rounded-xl bg-surface-container text-on-surface-variant font-semibold text-sm"
+                className="flex-1 py-2.5 rounded-xl bg-surface-container hover:bg-white/10 text-on-surface-variant font-semibold text-sm transition-colors cursor-pointer"
               >
                 Отмена
               </button>
               <button
+                type="button"
                 onClick={() => {
                   const fn = confirmState.onConfirm;
                   setConfirmState(null);
                   fn();
                 }}
-                className="flex-1 py-2.5 rounded-xl bg-red-500/90 text-white font-semibold text-sm"
+                className="flex-1 py-2.5 rounded-xl bg-red-500/90 hover:bg-red-500 text-white font-semibold text-sm transition-colors cursor-pointer"
               >
                 {confirmState.confirmLabel}
               </button>
             </div>
+            {confirmState.secondaryLabel && confirmState.onSecondaryConfirm && (
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = confirmState.onSecondaryConfirm!;
+                  setConfirmState(null);
+                  fn();
+                }}
+                className="w-full py-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 font-semibold text-xs transition-colors cursor-pointer"
+              >
+                {confirmState.secondaryLabel}
+              </button>
+            )}
           </div>
         </div>
       )}

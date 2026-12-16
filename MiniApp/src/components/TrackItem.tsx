@@ -36,7 +36,7 @@ export const TrackItem = memo(function TrackItem({
     dragging.current = false;
   }, [track.id, track.coverUrl, xMV]);
 
-  const REVEAL = -76;
+  const REVEAL = -80;
 
   const snapTo = (target: number) =>
     animate(xMV, target, { type: 'spring', stiffness: 600, damping: 40, mass: 0.4 });
@@ -44,7 +44,8 @@ export const TrackItem = memo(function TrackItem({
   const handleDragEnd = (_: unknown, info: PanInfo) => {
     const flickOpen = info.velocity.x < -200;
     const flickClose = info.velocity.x > 200;
-    const pastHalf = info.offset.x < REVEAL / 2;
+    const currentX = xMV.get();
+    const pastHalf = currentX < REVEAL / 2;
     snapTo(flickClose ? 0 : flickOpen || pastHalf ? REVEAL : 0);
     setTimeout(() => {
       dragging.current = false;
@@ -53,16 +54,20 @@ export const TrackItem = memo(function TrackItem({
 
   return (
     <div
-      className="relative rounded-xl overflow-hidden"
+      className="group relative rounded-xl overflow-hidden"
       style={{ transform: 'translateZ(0)', backfaceVisibility: 'hidden' }}
     >
       <button
-        onClick={() => {
+        type="button"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
           snapTo(0);
           onDelete(track);
         }}
         title={deleteTitle}
-        className="absolute inset-y-0 right-0 w-20 flex items-center justify-center bg-red-500/90 active:bg-red-600"
+        aria-label={deleteTitle}
+        className="absolute inset-y-0 right-0 w-20 flex items-center justify-center bg-red-500/90 hover:bg-red-500 active:bg-red-600 cursor-pointer transition-colors"
       >
         <Trash2 className="w-5 h-5 text-white" />
       </button>
@@ -76,7 +81,12 @@ export const TrackItem = memo(function TrackItem({
         }}
         onDragEnd={handleDragEnd}
         onClick={() => {
-          if (!dragging.current) onPlay(track);
+          if (dragging.current) return;
+          if (xMV.get() < -10) {
+            snapTo(0);
+            return;
+          }
+          onPlay(track);
         }}
         style={{ x: xMV, touchAction: 'pan-y', backgroundColor: 'var(--color-surface)' }}
         className={cn(
@@ -126,16 +136,35 @@ export const TrackItem = memo(function TrackItem({
 
         <span className="flex-shrink-0 text-xs text-on-surface-variant tabular-nums">{track.duration}</span>
 
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onAddToPlaylist(track);
-          }}
-          title="В плейлист"
-          className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:text-primary hover:bg-white/10 active:scale-90 transition-all shrink-0"
-        >
-          <ListPlus className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete(track);
+            }}
+            title={deleteTitle}
+            aria-label={deleteTitle}
+            className="hidden [@media(hover:hover)_and_(pointer:fine)]:flex w-8 h-8 rounded-full items-center justify-center text-on-surface-variant opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-red-400 hover:bg-red-500/15 active:scale-90 transition-all cursor-pointer shrink-0"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onAddToPlaylist(track);
+            }}
+            title="В плейлист"
+            aria-label="В плейлист"
+            className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:text-primary hover:bg-white/10 active:scale-90 transition-all cursor-pointer shrink-0"
+          >
+            <ListPlus className="w-4 h-4" />
+          </button>
+        </div>
       </motion.div>
     </div>
   );
