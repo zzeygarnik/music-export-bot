@@ -176,15 +176,37 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
             tmp.write(b"fake mp3 bytes")
             tmp_path = tmp.name
 
+        from aiogram.methods import SendAudio
+
+        class _UnhashableSendAudio:
+            """Mimics aiogram 3.x SendAudio (Pydantic TelegramMethod: awaitable, unhashable)."""
+            __hash__ = None
+
+            def __init__(self, result):
+                self._result = result
+
+            def __await__(self):
+                async def _send():
+                    return self._result
+                return _send().__await__()
+
+        self.assertIsNone(SendAudio.__hash__)
+
         sent_msg = SimpleNamespace(
             message_id=4321,
             audio=SimpleNamespace(file_id="tg_fid_123", duration=180, thumbnail=None),
         )
+        send_calls: list[dict] = []
+
+        def fake_answer_audio(**kwargs):
+            send_calls.append(kwargs)
+            return _UnhashableSendAudio(sent_msg)
+
         msg = SimpleNamespace(
             bot=SimpleNamespace(),
             chat=SimpleNamespace(id=55),
             edit_text=AsyncMock(),
-            answer_audio=AsyncMock(return_value=sent_msg),
+            answer_audio=fake_answer_audio,
             delete=AsyncMock(),
         )
         state = SimpleNamespace(get_state=AsyncMock(return_value=None))
@@ -209,6 +231,7 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)  # let create_task(log_track_sent) run
 
         # File cleaned up; single atomic log_track_sent carried both message_id & object_key
+        self.assertEqual(len(send_calls), 1)
         self.assertFalse(os.path.exists(tmp_path))
         mock_save_key.assert_not_awaited()
         self.assertEqual(len(log_calls), 1)

@@ -241,15 +241,17 @@ async def _sc_download_and_send(
                 log.warning("S3 upload failed path=%r: %s", path, _s3_err)
                 return None
 
-        send_coro = msg.answer_audio(
-            audio=FSInputFile(path, filename=_safe_audio_filename(disp_artist, disp_title, path)),
-            title=canonical_title or meta.get("title") or result.title,
-            performer=canonical_artist or meta.get("artist") or result.artist,
-            duration=actual_dur,
-            thumbnail=FSInputFile(cover_path) if cover_path else None,
-            reply_markup=track_feedback_keyboard(cache_key) if cache_key else None,
-        )
-        send_res, _s3_key = await asyncio.gather(send_coro, _upload_s3_safe(), return_exceptions=True)
+        async def _send_audio():
+            return await msg.answer_audio(
+                audio=FSInputFile(path, filename=_safe_audio_filename(disp_artist, disp_title, path)),
+                title=canonical_title or meta.get("title") or result.title,
+                performer=canonical_artist or meta.get("artist") or result.artist,
+                duration=actual_dur,
+                thumbnail=FSInputFile(cover_path) if cover_path else None,
+                reply_markup=track_feedback_keyboard(cache_key) if cache_key else None,
+            )
+
+        send_res, _s3_key = await asyncio.gather(_send_audio(), _upload_s3_safe(), return_exceptions=True)
         if isinstance(_s3_key, BaseException):
             log.warning("S3 upload task error path=%r: %s", path, _s3_key)
             _s3_key = None
